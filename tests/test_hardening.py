@@ -204,5 +204,48 @@ class EarlyUnit(unittest.TestCase):
         self.assertIn("fw-early.service", menu[menu.index("def uninstall():"):])
 
 
+class PackageStep(unittest.TestCase):
+    """Нода без доступа к зеркалам apt не должна мешать установке, если пакеты уже стоят."""
+    def run_block(self, installed, update_ok=True):
+        import subprocess
+        start = TEXT.index("# Пакеты:")
+        end = TEXT.index("python3 -c 'import sys; sys.exit(sys.version_info", start)
+        block = TEXT[start:end]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "dpkg").write_text('#!/bin/sh\ncase " %s " in *" $2 "*) exit 0;; esac\nexit 1\n' % " ".join(installed))
+            (base / "apt-get").write_text(
+                '#!/bin/sh\necho "$*" >> %s/apt_calls\ncase "$*" in *update*) exit %d;; esac\nexit 0\n'
+                % (base, 0 if update_ok else 100))
+            for name in ("dpkg", "apt-get"):
+                (base / name).chmod(0o755)
+            result = subprocess.run(["bash", "-eu", "-c", block], capture_output=True, text=True,
+                                    env={**os.environ, "PATH": f"{base}:{os.environ['PATH']}"}, timeout=30)
+            calls = (base / "apt_calls").read_text().splitlines() if (base / "apt_calls").exists() else []
+            return result, calls
+
+    ALL = ["ca-certificates", "curl", "nftables", "python3", "util-linux", "iproute2"]
+
+    def test_everything_installed_means_apt_is_not_touched(self):
+        result, calls = self.run_block(self.ALL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_only_missing_packages_are_installed(self):
+        result, calls = self.run_block([p for p in self.ALL if p != "iproute2"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(calls[-1].endswith("iproute2"), calls)
+        self.assertNotIn("curl", calls[-1])
+
+    def test_failed_update_does_not_stop_the_install(self):
+        result, calls = self.run_block([], update_ok=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 2, calls)
+
+    def test_update_has_timeouts(self):
+        result, calls = self.run_block([])
+        self.assertIn("Acquire::http::Timeout", calls[0])
+
+
 if __name__ == "__main__":
     unittest.main()

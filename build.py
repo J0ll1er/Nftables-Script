@@ -5277,6 +5277,25 @@ for key, replacement in (("menu", menu), ("update", upd)):
     parts[key] = (a2, b2, new_text[a2:b2])
 
 # Установщик вне heredoc также патчится при сборке.
+# Находка из проверки на ноде: apt-get update без таймаута висел 11 минут, хотя все пакеты уже стояли.
+new_text = replace_once(new_text, """echo 'Ставлю пакеты: nftables, python3, curl.'
+apt-get update </dev/null
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\
+  ca-certificates curl nftables python3 util-linux iproute2 </dev/null
+""", """# Пакеты: если всё нужное уже стоит, apt не трогаем (на ноде без доступа к зеркалам он зависал на минуты).
+missing=
+for pkg in ca-certificates curl nftables python3 util-linux iproute2; do
+  dpkg -s "$pkg" >/dev/null 2>&1 || missing="$missing $pkg"
+done
+if [ -z "$missing" ]; then
+  echo 'Нужные пакеты уже стоят, apt не трогаю.'
+else
+  echo "Ставлю пакеты:$missing"
+  apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update </dev/null \\
+    || echo 'WARN: apt-get update не удался, ставлю из того, что есть в кэше' >&2
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $missing </dev/null
+fi
+""", "установщик: пакеты без лишнего apt")
 # ---------------------------------------------------------------- аудит 1.11.0: юнит обновления
 # Находка 4: битый fw.nft не должен блокировать обновление, которое его чинит («-» — ошибка предпроверки не фатальна).
 # Находка 9: oneshot-юнит без таймаута может висеть вечно вместе с lock'ом.

@@ -61,10 +61,19 @@ valid_ports() {
   done
 }
 
-echo 'Ставлю пакеты: nftables, python3, curl.'
-apt-get update </dev/null
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-  ca-certificates curl nftables python3 util-linux iproute2 </dev/null
+# Пакеты: если всё нужное уже стоит, apt не трогаем (на ноде без доступа к зеркалам он зависал на минуты).
+missing=
+for pkg in ca-certificates curl nftables python3 util-linux iproute2; do
+  dpkg -s "$pkg" >/dev/null 2>&1 || missing="$missing $pkg"
+done
+if [ -z "$missing" ]; then
+  echo 'Нужные пакеты уже стоят, apt не трогаю.'
+else
+  echo "Ставлю пакеты:$missing"
+  apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update </dev/null \
+    || echo 'WARN: apt-get update не удался, ставлю из того, что есть в кэше' >&2
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $missing </dev/null
+fi
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || {
   echo 'Нужен Python 3.9 или новее.' >&2
   exit 1

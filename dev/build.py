@@ -6,9 +6,10 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent  # dev/
+REPO = ROOT.parent  # корень репозитория: готовый установщик и CHANGELOG.md
 ORIG = ROOT / "orig-fw-install.sh"
-OUT = ROOT / "fw-install.sh"
+OUT = REPO / "fw-install.sh"
 BUILD = ROOT / "build"
 
 text = ORIG.read_bytes().decode("utf-8")
@@ -1411,7 +1412,7 @@ menu = replace_once(menu, '${LAN_ALLOW-10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 1
 
 # ---------------------------------------------------------------- версии, обновление и откат скрипта
 # Номер версии берётся из верхнего заголовка «## X.Y.Z» в CHANGELOG.md: он записан в одном месте.
-_top_version = re.search(r"^##\s+(\d+\.\d+\.\d+)\s*$", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
+_top_version = re.search(r"^##\s+(\d+\.\d+\.\d+)\s*$", (REPO / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
 if not _top_version:
     sys.exit("в CHANGELOG.md нет заголовка вида «## 1.2.3»")
 VERSION = _top_version.group(1)
@@ -5650,7 +5651,7 @@ if test_marker not in tests_text:
         self.assertTrue((fw / "fw.nft.pending").is_file())
 
     def test_nftables_dropin_rolls_back_before_loading_rules(self):
-        script = (ROOT / "fw-install.sh").read_text()
+        script = (REPO / "fw-install.sh").read_text()
         line = next(line for line in script.splitlines() if line.startswith("ExecStartPost="))
         self.assertLess(line.index("fw-menu --rollback"), line.index("/usr/sbin/nft -f"))
         self.assertNotIn("fw.nft.pending", line)

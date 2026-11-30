@@ -7,6 +7,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parent.parent
+REPO = ROOT.parent
 MAJOR = int(subprocess.check_output(["bash", "-c", "echo ${BASH_VERSINFO[0]}"], text=True))
 
 
@@ -348,7 +349,7 @@ class UpdaterLimits(unittest.TestCase):
 
     def run_dropin(self, names):
         import tempfile
-        script = (ROOT / "fw-install.sh").read_text()
+        script = (REPO / "fw-install.sh").read_text()
         line = next(l for l in script.splitlines() if l.startswith("ExecStartPost="))
         command = line[len("ExecStartPost=-/bin/sh -c '"):].rsplit("'", 1)[0].replace("$$", "$")
         with tempfile.TemporaryDirectory() as tmp:
@@ -371,28 +372,28 @@ class UpdaterLimits(unittest.TestCase):
         self.assertEqual(self.run_dropin([".rollback-" + "d" * 32]), ["--rollback", "d" * 32])
 
     def test_nftables_dropin_rolls_back_before_loading_rules(self):
-        script = (ROOT / "fw-install.sh").read_text()
+        script = (REPO / "fw-install.sh").read_text()
         line = next(line for line in script.splitlines() if line.startswith("ExecStartPost="))
         self.assertLess(line.index("fw-menu --rollback"), line.index("/usr/sbin/nft -f"))
         self.assertNotIn("fw.nft.pending", line)
 
 class InstallerAsn(unittest.TestCase):
     def test_upgrade_does_not_offer_default_asn(self):
-        script = (ROOT / "fw-install.sh").read_text()
+        script = (REPO / "fw-install.sh").read_text()
         upgrade = script.split("if [ \"$mode\" = upgrade ]; then", 1)[1].split(
             "# ----------------------------------------------------------- новая установка", 1)[0]
         self.assertNotIn("Добавить штатный набор", upgrade)
         self.assertNotIn('"$DEFAULT_ASN" >> "$FW/asn.txt"', upgrade)
 
     def test_upgrade_does_not_add_lan_allow(self):
-        script = (ROOT / "fw-install.sh").read_text()
+        script = (REPO / "fw-install.sh").read_text()
         upgrade = script.split('if [ "$mode" = upgrade ]; then', 1)[1].split(
             "# ----------------------------------------------------------- новая установка", 1)[0]
         self.assertNotIn('echo \'LAN_ALLOW=', upgrade)
         self.assertIn('LAN_ALLOW выключен.', upgrade)
 
     def test_new_install_offers_only_server_subnet(self):
-        script = (ROOT / "fw-install.sh").read_text()
+        script = (REPO / "fw-install.sh").read_text()
         install = script.split("# ----------------------------------------------------------- новая установка", 1)[1]
         self.assertIn('ip -4 route get 1.1.1.1', install)
         self.assertIn('if [ "$enable_lan" = да ]; then lan_default=$lan_candidate; fi', install)

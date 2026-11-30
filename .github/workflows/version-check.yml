@@ -13,11 +13,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: fw-install.sh совпадает с результатом build.py
+      - name: fw-install.sh совпадает с результатом dev/build.py
         run: |
-          python3 -I build.py
+          python3 -I dev/build.py
           if ! git diff --exit-code -- fw-install.sh; then
-            echo "::error::fw-install.sh не совпадает со сборкой. Запусти python3 -I build.py и закоммить результат."
+            echo "::error::fw-install.sh не совпадает со сборкой. Запусти python3 -I dev/build.py и закоммить результат."
             exit 1
           fi
       - name: Изменение установщика сопровождается новой версией

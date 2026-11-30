@@ -7,7 +7,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parent.parent
-TEXT = (ROOT / "fw-install.sh").read_text(encoding="utf-8")
+REPO = ROOT.parent
+TEXT = (REPO / "fw-install.sh").read_text(encoding="utf-8")
 
 
 def heredoc(marker):

@@ -6,7 +6,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
-TEXT = (ROOT / "fw-install.sh").read_text(encoding="utf-8")
+REPO = ROOT.parent
+TEXT = (REPO / "fw-install.sh").read_text(encoding="utf-8")
 ASK = TEXT[TEXT.index("# --- вопрос про blocklist.de ---"):TEXT.index("# --- конец вопроса про blocklist.de ---")]
 WRITE_START = TEXT.index('if [ "$blocklist_ssh" = нет ]; then')
 WRITE = TEXT[WRITE_START:TEXT.index("install_seed\n", WRITE_START)]

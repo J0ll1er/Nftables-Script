@@ -13,6 +13,7 @@ import unittest.mock
 
 
 ROOT = Path(__file__).resolve().parent.parent
+REPO = ROOT.parent
 LOADER = importlib.machinery.SourceFileLoader("fwmenu_motd", str(ROOT / "build" / "fw-menu"))
 SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 
@@ -117,7 +118,7 @@ class Motd(unittest.TestCase):
         self.assertFalse(hasattr(self.menu, "disable_motd_notice"))
 
     def test_installer_sets_it_up_without_opening_the_menu(self):
-        installer = (ROOT / "fw-install.sh").read_text(encoding="utf-8")
+        installer = (REPO / "fw-install.sh").read_text(encoding="utf-8")
         self.assertGreaterEqual(installer.count('"$MENU" --ensure-motd'), 2)
         self.assertIn('--ensure-motd', (ROOT / "build" / "fw-menu").read_text(encoding="utf-8"))
 

@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
+REPO = ROOT.parent
 RULES = "add table inet fw\ndelete table inet fw\ntable inet fw {\n chain input {\n  type filter hook input priority 0; policy accept;\n }\n}\n"
 
 NFT_STUB = r'''#!/bin/bash
@@ -291,7 +292,7 @@ class WatchdogRealNft(unittest.TestCase):
 class WatchdogInstaller(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.text = (ROOT / "fw-install.sh").read_text(encoding="utf-8")
+        cls.text = (REPO / "fw-install.sh").read_text(encoding="utf-8")
 
     def heredoc(self, marker):
         match = re.search(rf"<<'{marker}'\n(.*?)\n{marker}\n", self.text, re.S)
@@ -344,7 +345,7 @@ class WatchdogInstaller(unittest.TestCase):
         self.assertEqual(self.text.count("systemctl restart fw-watchdog.timer"), 2)
 
     def test_install_script_is_valid_shell(self):
-        subprocess.run(["bash", "-n", str(ROOT / "fw-install.sh")], check=True)
+        subprocess.run(["bash", "-n", str(REPO / "fw-install.sh")], check=True)
 
     def test_unit_files_pass_systemd_analyze_if_available(self):
         if not shutil.which("systemd-analyze"):

@@ -220,3 +220,4 @@ echo "ip" >> /opt/fw/trusted.local.txt
 ```bash
 */5 * * * * root out=$(/usr/local/sbin/fw-menu --check); c=$?; s=up; [ $c -eq 2 ] && s=down; curl -fsS -m 10 --get "https://KUMA/api/push/TOKEN" --data-urlencode "status=$s" --data-urlencode "msg=$out" >/dev/null
 ```
+

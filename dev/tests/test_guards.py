@@ -6,6 +6,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parent.parent
+REPO = ROOT.parent
 MAJOR = int(subprocess.check_output(["bash", "-c", "echo ${BASH_VERSINFO[0]}"], text=True))
 
 
@@ -134,7 +135,7 @@ class InstallerSshWarning(unittest.TestCase):
 
     @staticmethod
     def snippet():
-        text = (ROOT / "fw-install.sh").read_text(encoding="utf-8")
+        text = (REPO / "fw-install.sh").read_text(encoding="utf-8")
         begin = text.index("# SSH-порт и геофильтр (установка)")
         end = text.index("# конец проверки SSH-порта", begin)
         return text[begin:end]

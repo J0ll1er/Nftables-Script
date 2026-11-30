@@ -14,6 +14,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parent.parent
+REPO = ROOT.parent
 LOADER = importlib.machinery.SourceFileLoader("fwmenu_versions", str(ROOT / "build" / "fw-menu"))
 SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 CHANGELOG = """# Журнал изменений
@@ -76,24 +77,24 @@ class Versions(unittest.TestCase):
         self.assertGreater(self.menu.version_key("1.10.0"), self.menu.version_key("1.9.0"))
 
     def test_real_changelog_is_parsable(self):
-        releases = self.menu.parse_changelog((ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+        releases = self.menu.parse_changelog((REPO / "CHANGELOG.md").read_text(encoding="utf-8"))
         self.assertTrue(releases)
-        installer = (ROOT / "fw-install.sh").read_text(encoding="utf-8")
+        installer = (REPO / "fw-install.sh").read_text(encoding="utf-8")
         self.assertIn(f"FW_VERSION='{releases[0]['version']}'", installer)
 
     def test_build_takes_version_from_changelog(self):
         build = (ROOT / "build.py").read_text(encoding="utf-8")
         self.assertNotRegex(build, r'(?m)^VERSION = "')
-        top = re.search(r"(?m)^##\s+(\d+\.\d+\.\d+)\s*$", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")).group(1)
-        for name in ("fw-install.sh", "build/fw-menu"):
-            found = re.search(r"FW_VERSION[ =]+['\"](\d+\.\d+\.\d+)['\"]", (ROOT / name).read_text(encoding="utf-8"))
-            self.assertEqual(found.group(1), top, name)
+        top = re.search(r"(?m)^##\s+(\d+\.\d+\.\d+)\s*$", (REPO / "CHANGELOG.md").read_text(encoding="utf-8")).group(1)
+        for path in (REPO / "fw-install.sh", ROOT / "build" / "fw-menu"):
+            found = re.search(r"FW_VERSION[ =]+['\"](\d+\.\d+\.\d+)['\"]", path.read_text(encoding="utf-8"))
+            self.assertEqual(found.group(1), top, path.name)
 
     def test_workflows_read_top_version_the_same_way(self):
         # Заголовок вроде «## Не выпущено» сверху не должен ни ломать выпуск, ни путать версии между проверками.
         pattern = "^## [0-9]+\\.[0-9]+\\.[0-9]+[[:space:]]*$"
         for name in ("version-check.yml", "tag-release.yml"):
-            text = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+            text = (REPO / ".github" / "workflows" / name).read_text(encoding="utf-8")
             self.assertIn(pattern, text, name)
 
     def test_shows_newer_versions_and_fixes(self):

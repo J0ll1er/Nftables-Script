@@ -419,8 +419,8 @@ class WatchdogUninstall(unittest.TestCase):
         stop = text.index('["systemctl", "disable", "--now", "fw-watchdog.timer"]')
         main = text.index('["systemctl", "disable", "--now", "fw-update.timer", "fw-update.service"]')
         self.assertLess(stop, main, "сторож останавливается раньше, чем удаляется таблица")
-        self.assertIn("installed_files.extend(path for path in (WATCHDOG_SERVICE_FILE, WATCHDOG_TIMER_FILE)", text)
-        self.assertIn('("fw-update.service", "fw-update.timer", "fw-watchdog.timer")', text)
+        self.assertIn("installed_files.extend(path for path in (EARLY_SERVICE_FILE, WATCHDOG_SERVICE_FILE, WATCHDOG_TIMER_FILE)", text)
+        self.assertIn('("fw-update.service", "fw-update.timer", "fw-watchdog.timer", "fw-early.service")', text)
 
     def test_uninstall_stops_one_off_timers(self):
         # Находка 13: разовые таймеры (blocklist, откат, повтор) переживали удаление и запускали уже несуществующие файлы.

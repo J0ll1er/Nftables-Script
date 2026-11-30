@@ -22,6 +22,7 @@ FW=/opt/fw
 MENU=/usr/local/sbin/fw-menu
 SERVICE=/etc/systemd/system/fw-update.service
 TIMER=/etc/systemd/system/fw-update.timer
+EARLY_SERVICE=/etc/systemd/system/fw-early.service
 WD_SERVICE=/etc/systemd/system/fw-watchdog.service
 WD_TIMER=/etc/systemd/system/fw-watchdog.timer
 NFT_DROPIN=/etc/systemd/system/nftables.service.d/10-fw-restore.conf
@@ -1279,6 +1280,7 @@ LOCAL_CONFIG = DIRECTORY / "local.conf"
 MENU_FILE = Path("/usr/local/sbin/fw-menu")
 SERVICE_FILE = Path("/etc/systemd/system/fw-update.service")
 TIMER_FILE = Path("/etc/systemd/system/fw-update.timer")
+EARLY_SERVICE_FILE = Path("/etc/systemd/system/fw-early.service")
 WATCHDOG_SERVICE_FILE = Path("/etc/systemd/system/fw-watchdog.service")
 WATCHDOG_TIMER_FILE = Path("/etc/systemd/system/fw-watchdog.timer")
 NFT_DROPIN = Path("/etc/systemd/system/nftables.service.d/10-fw-restore.conf")
@@ -5394,15 +5396,16 @@ def uninstall():
         installed_files.append(NFT_DROPIN)
     if SCHEDULE_FILE.is_file():
         installed_files.append(SCHEDULE_FILE)
-    installed_files.extend(path for path in (WATCHDOG_SERVICE_FILE, WATCHDOG_TIMER_FILE) if path.is_file())
+    installed_files.extend(path for path in (EARLY_SERVICE_FILE, WATCHDOG_SERVICE_FILE, WATCHDOG_TIMER_FILE) if path.is_file())
     for path in installed_files:
         shutil.copy2(path, backup / path.name)
-    enabled_units = [unit for unit in ("fw-update.service", "fw-update.timer", "fw-watchdog.timer")
+    enabled_units = [unit for unit in ("fw-update.service", "fw-update.timer", "fw-watchdog.timer", "fw-early.service")
                      if run("systemctl", "is-enabled", "--quiet", unit)]
     timer_active = run("systemctl", "is-active", "--quiet", "fw-update.timer")
     restore = write_uninstall_restore(backup, installed_files, keep_guard, enabled_units, timer_active)
     try:
         subprocess.run(["systemctl", "disable", "--now", "fw-watchdog.timer"], check=False, capture_output=True)
+        subprocess.run(["systemctl", "disable", "fw-early.service"], check=False, capture_output=True)
         # Разовые таймеры (цепочка blocklist, откат, повтор) пережили бы удаление и запустили бы уже несуществующие файлы.
         subprocess.run(["systemctl", "stop", "fw-blocklist-*.timer", "fw-rollback-*.timer", "fw-update-retry.timer"],
                        check=False, capture_output=True)
@@ -7673,6 +7676,26 @@ Persistent=true
 WantedBy=timers.target
 FW_TIMER_FILE
 
+# Ранняя загрузка правил (находка 8): до сети, чтобы не было окна без файрвола, пока ждём network-online.
+cat > "$stage/fw-early.service" <<'FW_EARLY_SERVICE_FILE'
+[Unit]
+Description=Load inet fw rules before the network comes up
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Пропускает загрузку, если автообновление выключено вручную, нет снимка, идёт незавершённое применение
+# или правила уже загружены. Битый снимок не загружается и загрузку системы не ломает.
+ExecStart=-/bin/sh -c 'systemctl is-enabled --quiet fw-update.timer || exit 0; [ -s /opt/fw/fw.nft ] || exit 0; for s in /opt/fw/.rollback-*; do [ ! -d "$$s" ] || exit 0; done; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; /usr/sbin/nft -c -f /opt/fw/fw.nft && /usr/sbin/nft -f /opt/fw/fw.nft'
+
+[Install]
+WantedBy=multi-user.target
+FW_EARLY_SERVICE_FILE
+
 cat > "$stage/fw-watchdog.service" <<'FW_WATCHDOG_SERVICE_FILE'
 [Unit]
 Description=Check inet fw rules are loaded and restore them if removed
@@ -7700,7 +7723,7 @@ FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
     '5158213555d48ebcdc64cbe3b1d979bab7c7db2bab0f0a23cac016cd4409c77b' "$stage/update-fw.sh" \
-    'aa8b2c5c98ea87d6debe79725541c9e48a5a43b9452da4d3f0650a07eda03107' "$stage/fw-menu" \
+    'f87c8069eb02e0b2d2b954145ed00996ec3d1d641ea527f95d8bfc47cf317937' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1
@@ -7806,6 +7829,8 @@ if [ "$mode" = upgrade ]; then
     install -m 0644 "$stage/nftables-restore.conf" "$NFT_DROPIN"
   fi
   if [ ! -f "$TIMER" ]; then install -m 0644 "$stage/fw-update.timer" "$TIMER"; fi
+  install -m 0644 "$stage/fw-early.service" "$EARLY_SERVICE"
+  systemctl enable fw-early.service </dev/null >/dev/null 2>&1 || echo 'WARN: не удалось включить раннюю загрузку правил: systemctl enable fw-early.service' >&2
   install -m 0644 "$stage/fw-watchdog.service" "$WD_SERVICE"
   install -m 0644 "$stage/fw-watchdog.timer" "$WD_TIMER"
   systemctl daemon-reload </dev/null
@@ -8003,9 +8028,11 @@ install -m 0644 "$stage/fw-update.timer" "$TIMER"
 install -m 0644 "$stage/nftables-restore.conf" "$FW/nftables-restore.conf"
 install -d -m 0755 "${NFT_DROPIN%/*}"
 install -m 0644 "$stage/nftables-restore.conf" "$NFT_DROPIN"
+install -m 0644 "$stage/fw-early.service" "$EARLY_SERVICE"
 install -m 0644 "$stage/fw-watchdog.service" "$WD_SERVICE"
 install -m 0644 "$stage/fw-watchdog.timer" "$WD_TIMER"
 systemctl daemon-reload </dev/null
+systemctl enable fw-early.service </dev/null >/dev/null 2>&1 || echo 'WARN: не удалось включить раннюю загрузку правил: systemctl enable fw-early.service' >&2
 if systemctl enable fw-watchdog.timer </dev/null >/dev/null 2>&1 && systemctl restart fw-watchdog.timer </dev/null >/dev/null 2>&1; then
   echo 'Сторож правил включён: раз в 5 минут проверяет, что правила на месте, и возвращает их, если их сняли.'
 else

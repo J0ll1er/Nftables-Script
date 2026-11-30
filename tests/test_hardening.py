@@ -129,5 +129,80 @@ class InstallerWrapper(unittest.TestCase):
         self.assertEqual(body[-2], "}")
 
 
+class EarlyUnit(unittest.TestCase):
+    """Находка 8: правила поднимаются до сети, а не после network-online."""
+    def unit(self):
+        return heredoc("FW_EARLY_SERVICE_FILE")
+
+    def test_unit_starts_before_the_network(self):
+        unit = self.unit()
+        for line in ("DefaultDependencies=no", "Before=network-pre.target", "Wants=network-pre.target",
+                     "Type=oneshot", "RemainAfterExit=yes", "WantedBy=multi-user.target"):
+            self.assertIn(line, unit)
+
+    def run_command(self, enabled=True, snapshot=True, rollback=False, loaded=False, bad=False):
+        import shlex
+        import subprocess
+        unit = self.unit()
+        line = next(l for l in unit.splitlines() if l.startswith("ExecStart="))
+        command = shlex.split(line[len("ExecStart="):].lstrip("-"))
+        self.assertEqual(command[:2], ["/bin/sh", "-c"])
+        script = command[2].replace("$$", "$")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fw = base / "fw"
+            fw.mkdir()
+            if snapshot:
+                (fw / "fw.nft").write_text("rules\n")
+            if rollback:
+                (fw / (".rollback-" + "a" * 32)).mkdir()
+            stubs = base / "stubs"
+            stubs.mkdir()
+            (stubs / "systemctl").write_text("#!/bin/sh\nexit %d\n" % (0 if enabled else 1))
+            (stubs / "nft").write_text(
+                "#!/bin/sh\necho \"$*\" >> %s/calls\n"
+                "case \"$*\" in \"list chain inet fw input\") exit %d;; \"-c -f\"*) exit %d;; esac\nexit 0\n"
+                % (base, 0 if loaded else 1, 1 if bad else 0))
+            for stub in stubs.iterdir():
+                stub.chmod(0o755)
+            script = script.replace("/opt/fw", str(fw)).replace("/usr/sbin/nft", "nft")
+            result = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True,
+                                    env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"}, timeout=30)
+            calls = (base / "calls").read_text().splitlines() if (base / "calls").exists() else []
+            return result.returncode, calls
+
+    def test_loads_the_confirmed_snapshot(self):
+        code, calls = self.run_command()
+        self.assertEqual(code, 0)
+        self.assertTrue(any(c.startswith("-f ") for c in calls), calls)
+        self.assertLess([i for i, c in enumerate(calls) if c.startswith("-c -f")][0],
+                        [i for i, c in enumerate(calls) if c.startswith("-f ")][0])
+
+    def test_bad_snapshot_is_not_loaded_and_does_not_fail_the_boot(self):
+        code, calls = self.run_command(bad=True)
+        self.assertFalse(any(c.startswith("-f ") for c in calls), calls)
+
+    def test_nothing_happens_when_manually_disabled(self):
+        self.assertEqual(self.run_command(enabled=False)[1], [])
+
+    def test_nothing_happens_without_a_snapshot(self):
+        self.assertEqual(self.run_command(snapshot=False)[1], [])
+
+    def test_unfinished_apply_is_left_to_the_updater(self):
+        self.assertEqual(self.run_command(rollback=True)[1], [])
+
+    def test_already_loaded_rules_are_not_reloaded(self):
+        self.assertFalse(any(c.startswith("-f ") for c in self.run_command(loaded=True)[1]))
+
+    def test_installer_installs_and_enables_it_on_both_paths(self):
+        self.assertEqual(TEXT.count('install -m 0644 "$stage/fw-early.service" "$EARLY_SERVICE"'), 2)
+        self.assertEqual(TEXT.count("systemctl enable fw-early.service </dev/null"), 2)
+
+    def test_uninstall_removes_it(self):
+        menu = (ROOT / "build" / "fw-menu").read_text(encoding="utf-8")
+        self.assertIn("EARLY_SERVICE_FILE", menu)
+        self.assertIn("fw-early.service", menu[menu.index("def uninstall():"):])
+
+
 if __name__ == "__main__":
     unittest.main()

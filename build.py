@@ -5125,19 +5125,21 @@ upd = replace_once(upd, 'WARN_LOG=$(mktemp) || WARN_LOG=/dev/null\n', WATCHDOG_B
 
 menu = replace_once(menu, 'TIMER_FILE = Path("/etc/systemd/system/fw-update.timer")\n',
     'TIMER_FILE = Path("/etc/systemd/system/fw-update.timer")\n'
+    'EARLY_SERVICE_FILE = Path("/etc/systemd/system/fw-early.service")\n'
     'WATCHDOG_SERVICE_FILE = Path("/etc/systemd/system/fw-watchdog.service")\n'
     'WATCHDOG_TIMER_FILE = Path("/etc/systemd/system/fw-watchdog.timer")\n', "сторож: пути юнитов")
 menu = replace_once(menu, '''    if SCHEDULE_FILE.is_file():
         installed_files.append(SCHEDULE_FILE)
 ''', '''    if SCHEDULE_FILE.is_file():
         installed_files.append(SCHEDULE_FILE)
-    installed_files.extend(path for path in (WATCHDOG_SERVICE_FILE, WATCHDOG_TIMER_FILE) if path.is_file())
+    installed_files.extend(path for path in (EARLY_SERVICE_FILE, WATCHDOG_SERVICE_FILE, WATCHDOG_TIMER_FILE) if path.is_file())
 ''', "сторож: файлы при удалении")
 menu = replace_once(menu, 'enabled_units = [unit for unit in ("fw-update.service", "fw-update.timer")\n',
-    'enabled_units = [unit for unit in ("fw-update.service", "fw-update.timer", "fw-watchdog.timer")\n', "сторож: восстановление автозапуска")
+    'enabled_units = [unit for unit in ("fw-update.service", "fw-update.timer", "fw-watchdog.timer", "fw-early.service")\n', "сторож: восстановление автозапуска")
 menu = replace_once(menu, '''        subprocess.run(["systemctl", "disable", "--now", "fw-update.timer", "fw-update.service"], check=True)
         fd = os.open(DIRECTORY, os.O_RDONLY | os.O_DIRECTORY)
 ''', '''        subprocess.run(["systemctl", "disable", "--now", "fw-watchdog.timer"], check=False, capture_output=True)
+        subprocess.run(["systemctl", "disable", "fw-early.service"], check=False, capture_output=True)
         # Разовые таймеры (цепочка blocklist, откат, повтор) пережили бы удаление и запустили бы уже несуществующие файлы.
         subprocess.run(["systemctl", "stop", "fw-blocklist-*.timer", "fw-rollback-*.timer", "fw-update-retry.timer"],
                        check=False, capture_output=True)
@@ -5491,9 +5493,27 @@ new_text = replace_once(new_text, "FW=/opt/fw\nMENU=/usr/local/sbin/fw-menu\n",
 # Сторож правил: служба и таймер ставятся и включаются сами и при установке, и при обновлении.
 new_text = replace_once(new_text, 'TIMER=/etc/systemd/system/fw-update.timer\n',
     'TIMER=/etc/systemd/system/fw-update.timer\n'
+    'EARLY_SERVICE=/etc/systemd/system/fw-early.service\n'
     'WD_SERVICE=/etc/systemd/system/fw-watchdog.service\n'
     'WD_TIMER=/etc/systemd/system/fw-watchdog.timer\n', "сторож: пути в установщике")
 new_text = replace_once(new_text, "if ! printf '%s  %s\\n%s  %s\\n%s  %s\\n' \\\n",
+    "# Ранняя загрузка правил (находка 8): до сети, чтобы не было окна без файрвола, пока ждём network-online.\n"
+    "cat > \"$stage/fw-early.service\" <<'FW_EARLY_SERVICE_FILE'\n"
+    "[Unit]\n"
+    "Description=Load inet fw rules before the network comes up\n"
+    "DefaultDependencies=no\n"
+    "Before=network-pre.target\n"
+    "Wants=network-pre.target\n"
+    "After=local-fs.target\n\n"
+    "[Service]\n"
+    "Type=oneshot\n"
+    "RemainAfterExit=yes\n"
+    "# Пропускает загрузку, если автообновление выключено вручную, нет снимка, идёт незавершённое применение\n"
+    "# или правила уже загружены. Битый снимок не загружается и загрузку системы не ломает.\n"
+    "ExecStart=-/bin/sh -c 'systemctl is-enabled --quiet fw-update.timer || exit 0; [ -s /opt/fw/fw.nft ] || exit 0; for s in /opt/fw/.rollback-*; do [ ! -d \"$$s\" ] || exit 0; done; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; /usr/sbin/nft -c -f /opt/fw/fw.nft && /usr/sbin/nft -f /opt/fw/fw.nft'\n\n"
+    "[Install]\n"
+    "WantedBy=multi-user.target\n"
+    "FW_EARLY_SERVICE_FILE\n\n"
     "cat > \"$stage/fw-watchdog.service\" <<'FW_WATCHDOG_SERVICE_FILE'\n"
     "[Unit]\n"
     "Description=Check inet fw rules are loaded and restore them if removed\n\n"
@@ -5516,6 +5536,8 @@ new_text = replace_once(new_text, "if ! printf '%s  %s\\n%s  %s\\n%s  %s\\n' \\\
     "FW_WATCHDOG_TIMER_FILE\n\n"
     "if ! printf '%s  %s\\n%s  %s\\n%s  %s\\n' \\\n", "сторож: юниты в установщике")
 new_text = replace_once(new_text, '  systemctl daemon-reload </dev/null\n  if [ -f "$FW/v2dat" ]; then\n',
+    '  install -m 0644 "$stage/fw-early.service" "$EARLY_SERVICE"\n'
+    '  systemctl enable fw-early.service </dev/null >/dev/null 2>&1 || echo \'WARN: не удалось включить раннюю загрузку правил: systemctl enable fw-early.service\' >&2\n'
     '  install -m 0644 "$stage/fw-watchdog.service" "$WD_SERVICE"\n'
     '  install -m 0644 "$stage/fw-watchdog.timer" "$WD_TIMER"\n'
     '  systemctl daemon-reload </dev/null\n'
@@ -5526,9 +5548,11 @@ new_text = replace_once(new_text, '  systemctl daemon-reload </dev/null\n  if [ 
     '  fi\n'
     '  if [ -f "$FW/v2dat" ]; then\n', "сторож: обновление")
 new_text = replace_once(new_text, 'systemctl daemon-reload </dev/null\n\nif [ "$HOOK" = prerouting ]; then\n',
+    'install -m 0644 "$stage/fw-early.service" "$EARLY_SERVICE"\n'
     'install -m 0644 "$stage/fw-watchdog.service" "$WD_SERVICE"\n'
     'install -m 0644 "$stage/fw-watchdog.timer" "$WD_TIMER"\n'
     'systemctl daemon-reload </dev/null\n'
+    'systemctl enable fw-early.service </dev/null >/dev/null 2>&1 || echo \'WARN: не удалось включить раннюю загрузку правил: systemctl enable fw-early.service\' >&2\n'
     'if systemctl enable fw-watchdog.timer </dev/null >/dev/null 2>&1 && systemctl restart fw-watchdog.timer </dev/null >/dev/null 2>&1; then\n'
     "  echo 'Сторож правил включён: раз в 5 минут проверяет, что правила на месте, и возвращает их, если их сняли.'\n"
     'else\n'

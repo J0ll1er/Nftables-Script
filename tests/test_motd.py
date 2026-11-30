@@ -80,18 +80,46 @@ class Motd(unittest.TestCase):
         self.menu.refresh_latest_version()
         self.assertEqual(self.menu.load_latest_cache()[0], "3.2.1")
 
-    def test_first_start_enables_and_remembers_choice(self):
-        with contextlib.redirect_stdout(io.StringIO()):
+    def ensure(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
             self.menu.ensure_motd_notice()
+        return out.getvalue()
+
+    def test_notice_is_always_on_and_silent(self):
+        self.assertEqual(self.ensure(), "")
         self.assertTrue(self.menu.MOTD_HOOK.exists())
         self.assertEqual(self.menu.motd_state(), "on")
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.menu.toggle_motd_notice()
-        self.assertFalse(self.menu.MOTD_HOOK.exists())
-        self.assertEqual(self.menu.motd_state(), "off")
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.menu.ensure_motd_notice()  # выбор «выключено» не перезаписывается
-        self.assertFalse(self.menu.MOTD_HOOK.exists())
+
+    def test_missing_hook_is_restored(self):
+        self.ensure()
+        self.menu.MOTD_HOOK.unlink()
+        self.ensure()
+        self.assertTrue(self.menu.MOTD_HOOK.exists())
+
+    def test_old_off_choice_no_longer_switches_it_off(self):
+        # Раньше уведомление можно было выключить пунктом меню; теперь оно включено всегда.
+        self.menu.write_motd_state("off")
+        self.ensure()
+        self.assertTrue(self.menu.MOTD_HOOK.exists())
+        self.assertEqual(self.menu.motd_state(), "on")
+
+    def test_existing_hook_is_not_rewritten_needlessly(self):
+        self.ensure()
+        before = self.menu.MOTD_HOOK.stat().st_mtime_ns
+        self.ensure()
+        self.assertEqual(self.menu.MOTD_HOOK.stat().st_mtime_ns, before)
+
+    def test_no_switch_in_menu_or_code(self):
+        source = (ROOT / "build" / "fw-menu").read_text(encoding="utf-8")
+        self.assertNotIn("toggle_motd_notice", source)
+        self.assertNotIn("Уведомление о новой версии при входе по SSH (включить", source)
+        self.assertNotIn("5 → 4", source)
+        self.assertFalse(hasattr(self.menu, "disable_motd_notice"))
+
+    def test_installer_sets_it_up_without_opening_the_menu(self):
+        installer = (ROOT / "fw-install.sh").read_text(encoding="utf-8")
+        self.assertGreaterEqual(installer.count('"$MENU" --ensure-motd'), 2)
+        self.assertIn('--ensure-motd', (ROOT / "build" / "fw-menu").read_text(encoding="utf-8"))
 
     def test_hooks_are_valid_shell(self):
         for path in (self.menu.MOTD_HOOK, self.menu.MOTD_PROFILE_HOOK):

@@ -4586,7 +4586,7 @@ def motd_hook_path():
 
 
 def motd_hook_text(path):
-    head = "# Создан fw-menu: сообщает при входе, что вышла новая версия. Выключается в fw-menu → 5 → 4.\n"
+    head = "# Создан fw-menu: сообщает при входе, что вышла новая версия.\n"
     if path == MOTD_HOOK:
         return f"#!/bin/sh\n{head}[ -x {MENU_FILE} ] && {MENU_FILE} --motd 2>/dev/null\nexit 0\n"
     return head + f'case $- in *i*) [ "$(id -u)" = 0 ] && [ -x {MENU_FILE} ] && {MENU_FILE} --motd 2>/dev/null;; esac\n'
@@ -4601,12 +4601,6 @@ def enable_motd_notice():
     write_text_atomic(path, motd_hook_text(path))
     os.chmod(path, 0o755 if path == MOTD_HOOK else 0o644)
     write_motd_state("on")
-
-
-def disable_motd_notice():
-    for path in (MOTD_HOOK, MOTD_PROFILE_HOOK):
-        path.unlink(missing_ok=True)
-    write_motd_state("off")
 
 
 def remove_motd_notice():
@@ -4664,23 +4658,15 @@ def motd_state():
 
 
 def ensure_motd_notice():
-    # При первом запуске меню уведомление включается само (один раз); дальше решает состояние «on» или «off».
-    if motd_state():
-        return
+    # Уведомление включено всегда: хук создаётся при установке и при каждом запуске меню, а потерянный восстанавливается.
+    # Старое состояние «off» (когда уведомление можно было выключить) больше ничего не значит.
+    path = motd_hook_path()
     try:
+        if path.is_file() and path.read_text(encoding="utf-8") == motd_hook_text(path) and motd_state() == "on":
+            return
         enable_motd_notice()
     except OSError:
         return
-    print(textwrap.fill("Включено уведомление о новой версии при входе по SSH. Отключить: fw-menu → 5 → 4.", width=92))
-
-
-def toggle_motd_notice():
-    if motd_state() == "off":
-        enable_motd_notice()
-        print("Уведомление о новой версии при входе по SSH включено.")
-    else:
-        disable_motd_notice()
-        print("Уведомление о новой версии при входе по SSH выключено.")
 
 
 def apply_rules():
@@ -5892,6 +5878,9 @@ def main():
     if sys.argv[1:] == ["--motd"]:
         motd_notice()
         return
+    if sys.argv[1:] == ["--ensure-motd"]:
+        ensure_motd_notice()
+        return
     if sys.argv[1:] == ["--refresh-latest"]:
         refresh_latest_version()
         return
@@ -5951,7 +5940,6 @@ def main():
             ("Версии и что исправлено", boxed("Версии", show_versions)),
             ("Обновить скрипт до последней версии", update_script),
             ("Откатить скрипт к другой версии", rollback_script),
-            ("Уведомление о новой версии при входе по SSH (включить или выключить)", toggle_motd_notice),
         )),
         ("Отключить или удалить", (
             ("Удалить правила и автообновление", remove_rules),
@@ -7742,7 +7730,7 @@ FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
     '4266207c7a0b8d213397713d55074e07aef29b9c96771759b63b5e3f9ff6fde3' "$stage/update-fw.sh" \
-    'f87c8069eb02e0b2d2b954145ed00996ec3d1d641ea527f95d8bfc47cf317937' "$stage/fw-menu" \
+    '62a23f184d98374be21d9a6831c5148601ccef6d16774da038958dd8cf9fc689' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1
@@ -7858,6 +7846,7 @@ if [ "$mode" = upgrade ]; then
   else
     echo 'WARN: не удалось включить сторож правил: systemctl enable --now fw-watchdog.timer' >&2
   fi
+  "$MENU" --ensure-motd </dev/null >/dev/null 2>&1 || true   # уведомление о новой версии при входе по SSH
   if [ -f "$FW/v2dat" ]; then
     mv -f "$FW/v2dat" "$backup/v2dat"
     echo 'v2dat больше не нужен: геобазу разбирает сам скрипт. Файл перенесён в резервную копию.'
@@ -8057,6 +8046,7 @@ if systemctl enable fw-watchdog.timer </dev/null >/dev/null 2>&1 && systemctl re
 else
   echo 'WARN: не удалось включить сторож правил: systemctl enable --now fw-watchdog.timer' >&2
 fi
+"$MENU" --ensure-motd </dev/null >/dev/null 2>&1 || true   # уведомление о новой версии при входе по SSH
 
 if [ "$HOOK" = prerouting ]; then
   echo 'Inbound опубликован из Docker-контейнера: фильтр ставится на prerouting.'

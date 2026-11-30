@@ -4542,7 +4542,7 @@ def motd_hook_path():
 
 
 def motd_hook_text(path):
-    head = "# Создан fw-menu: сообщает при входе, что вышла новая версия. Выключается в fw-menu → 5 → 4.\n"
+    head = "# Создан fw-menu: сообщает при входе, что вышла новая версия.\n"
     if path == MOTD_HOOK:
         return f"#!/bin/sh\n{head}[ -x {MENU_FILE} ] && {MENU_FILE} --motd 2>/dev/null\nexit 0\n"
     return head + f'case $- in *i*) [ "$(id -u)" = 0 ] && [ -x {MENU_FILE} ] && {MENU_FILE} --motd 2>/dev/null;; esac\n'
@@ -4557,12 +4557,6 @@ def enable_motd_notice():
     write_text_atomic(path, motd_hook_text(path))
     os.chmod(path, 0o755 if path == MOTD_HOOK else 0o644)
     write_motd_state("on")
-
-
-def disable_motd_notice():
-    for path in (MOTD_HOOK, MOTD_PROFILE_HOOK):
-        path.unlink(missing_ok=True)
-    write_motd_state("off")
 
 
 def remove_motd_notice():
@@ -4620,33 +4614,22 @@ def motd_state():
 
 
 def ensure_motd_notice():
-    # При первом запуске меню уведомление включается само (один раз); дальше решает состояние «on» или «off».
-    if motd_state():
-        return
+    # Уведомление включено всегда: хук создаётся при установке и при каждом запуске меню, а потерянный восстанавливается.
+    # Старое состояние «off» (когда уведомление можно было выключить) больше ничего не значит.
+    path = motd_hook_path()
     try:
+        if path.is_file() and path.read_text(encoding="utf-8") == motd_hook_text(path) and motd_state() == "on":
+            return
         enable_motd_notice()
     except OSError:
         return
-    print(textwrap.fill("Включено уведомление о новой версии при входе по SSH. Отключить: fw-menu → 5 → 4.", width=92))
-
-
-def toggle_motd_notice():
-    if motd_state() == "off":
-        enable_motd_notice()
-        print("Уведомление о новой версии при входе по SSH включено.")
-    else:
-        disable_motd_notice()
-        print("Уведомление о новой версии при входе по SSH выключено.")
 
 
 """
 menu = replace_once(menu, 'def apply_rules():\n', MOTD_CODE + 'def apply_rules():\n', "MOTD: код")
-menu = replace_once(menu, '            ("Откатить скрипт к другой версии", rollback_script),\n        )),\n        ("Отключить или удалить"',
-    '            ("Откатить скрипт к другой версии", rollback_script),\n'
-    '            ("Уведомление о новой версии при входе по SSH (включить или выключить)", toggle_motd_notice),\n'
-    '        )),\n        ("Отключить или удалить"', "MOTD: меню")
 menu = replace_once(menu, '    if sys.argv[1:] == ["--check-proxy"]:\n',
     '    if sys.argv[1:] == ["--motd"]:\n        motd_notice()\n        return\n'
+    '    if sys.argv[1:] == ["--ensure-motd"]:\n        ensure_motd_notice()\n        return\n'
     '    if sys.argv[1:] == ["--refresh-latest"]:\n        refresh_latest_version()\n        return\n'
     '    if sys.argv[1:] == ["--check-proxy"]:\n', "MOTD: команды")
 menu = replace_once(menu, '    sweep_ssh_keys()\n    entries = (\n', '    sweep_ssh_keys()\n    ensure_motd_notice()\n    entries = (\n', "MOTD: при запуске меню")
@@ -5575,6 +5558,7 @@ new_text = replace_once(new_text, '  systemctl daemon-reload </dev/null\n  if [ 
     '  else\n'
     "    echo 'WARN: не удалось включить сторож правил: systemctl enable --now fw-watchdog.timer' >&2\n"
     '  fi\n'
+    '  "$MENU" --ensure-motd </dev/null >/dev/null 2>&1 || true   # уведомление о новой версии при входе по SSH\n'
     '  if [ -f "$FW/v2dat" ]; then\n', "сторож: обновление")
 new_text = replace_once(new_text, 'systemctl daemon-reload </dev/null\n\nif [ "$HOOK" = prerouting ]; then\n',
     'install -m 0644 "$stage/fw-early.service" "$EARLY_SERVICE"\n'
@@ -5586,7 +5570,8 @@ new_text = replace_once(new_text, 'systemctl daemon-reload </dev/null\n\nif [ "$
     "  echo 'Сторож правил включён: раз в 5 минут проверяет, что правила на месте, и возвращает их, если их сняли.'\n"
     'else\n'
     "  echo 'WARN: не удалось включить сторож правил: systemctl enable --now fw-watchdog.timer' >&2\n"
-    'fi\n\n'
+    'fi\n'
+    '"$MENU" --ensure-motd </dev/null >/dev/null 2>&1 || true   # уведомление о новой версии при входе по SSH\n\n'
     'if [ "$HOOK" = prerouting ]; then\n', "сторож: новая установка")
 
 new_hashes = {}

@@ -5025,6 +5025,78 @@ menu = replace_once(menu, '''            print("Правила подтверж�
 upd = replace_once(upd, '    note "WARN: геобаза не скачалась с ${url#https://}"\n',
                    '    note "Геобаза не скачалась с ${url#https://}, пробую следующий адрес"\n', "геобаза: недоступный адрес не замечание")
 
+# ---------------------------------------------------------------- сторож правил (1.11.0)
+# Режим `update-fw.sh --watchdog` (раз в 5 минут от fw-watchdog.timer): если таблицу inet fw кто-то снёс
+# (nft flush ruleset, служба, которая перезаписывает nft), возвращает правила из fw.nft.
+WATCHDOG_BLOCK = r'''# Сторож (update-fw.sh --watchdog, раз в 5 минут от fw-watchdog.timer): если цепочку inet fw input кто-то снёс
+# (nft flush ruleset и т.п.), возвращает правила из fw.nft. Молчит, пока идёт применение или обновление,
+# и когда автообновление выключено вручную (или установка удалена).
+if [ "${1:-}" = "--watchdog" ]; then
+  MODE=watchdog
+  wd_ok() { nft -j list chain inet fw input 2>/dev/null | grep -q '"rule"'; }
+  wd_ok && exit 0
+  systemctl is-enabled --quiet fw-update.timer 2>/dev/null || exit 0
+  [ -s "$CACHE" ] || exit 0
+  for state in "$DIR"/.rollback-*; do [ ! -d "$state" ] || exit 0; done
+  exec 9<"$DIR" || exit 0
+  flock -n -x 9 || exit 0
+  exec 8>"$DIR/.apply.lock" || exit 0
+  flock -n -x 8 || exit 0
+  wd_ok && exit 0
+  [ -e "$ERRLOG" ] || ( umask 077; : > "$ERRLOG" ) 2>/dev/null
+  if err=$(nft -f "$CACHE" 2>&1) && wd_ok; then
+    msg="правила inet fw пропали, сторож вернул их из fw.nft"
+    if systemctl is-active --quiet docker 2>/dev/null; then
+      msg="$msg. Если у контейнеров пропала сеть, перезапусти Docker: его правила могли пропасть вместе с нашими"
+    fi
+    echo "$msg"; logline "WARN: $msg"
+    logger -t fw-watchdog -p auth.warning "$msg" 2>/dev/null || true
+    exit 0
+  fi
+  msg="правила inet fw пропали, сторож не смог их вернуть: ${err:-правила не появились}"
+  echo "$msg" >&2; logline "ERR: $msg"
+  logger -t fw-watchdog -p auth.err "$msg" 2>/dev/null || true
+  exit 1
+fi
+'''
+upd = replace_once(upd, 'WARN_LOG=$(mktemp) || WARN_LOG=/dev/null\n', WATCHDOG_BLOCK + 'WARN_LOG=$(mktemp) || WARN_LOG=/dev/null\n', "сторож: режим --watchdog")
+
+menu = replace_once(menu, 'TIMER_FILE = Path("/etc/systemd/system/fw-update.timer")\n',
+    'TIMER_FILE = Path("/etc/systemd/system/fw-update.timer")\n'
+    'WATCHDOG_SERVICE_FILE = Path("/etc/systemd/system/fw-watchdog.service")\n'
+    'WATCHDOG_TIMER_FILE = Path("/etc/systemd/system/fw-watchdog.timer")\n', "сторож: пути юнитов")
+menu = replace_once(menu, '''    if SCHEDULE_FILE.is_file():
+        installed_files.append(SCHEDULE_FILE)
+''', '''    if SCHEDULE_FILE.is_file():
+        installed_files.append(SCHEDULE_FILE)
+    installed_files.extend(path for path in (WATCHDOG_SERVICE_FILE, WATCHDOG_TIMER_FILE) if path.is_file())
+''', "сторож: файлы при удалении")
+menu = replace_once(menu, 'enabled_units = [unit for unit in ("fw-update.service", "fw-update.timer")\n',
+    'enabled_units = [unit for unit in ("fw-update.service", "fw-update.timer", "fw-watchdog.timer")\n', "сторож: восстановление автозапуска")
+menu = replace_once(menu, '''        subprocess.run(["systemctl", "disable", "--now", "fw-update.timer", "fw-update.service"], check=True)
+        fd = os.open(DIRECTORY, os.O_RDONLY | os.O_DIRECTORY)
+''', '''        subprocess.run(["systemctl", "disable", "--now", "fw-watchdog.timer"], check=False, capture_output=True)
+        subprocess.run(["systemctl", "disable", "--now", "fw-update.timer", "fw-update.service"], check=True)
+        fd = os.open(DIRECTORY, os.O_RDONLY | os.O_DIRECTORY)
+''', "сторож: остановка при удалении")
+menu = replace_once(menu, '''    timer = show_schedule_status()
+    if timer.get("ActiveState") in ("inactive", "failed", "deactivating"):
+        problems.append((33, "таймер обновления не активен: списки не обновляются"))
+''', '''    timer = show_schedule_status()
+    if timer.get("ActiveState") in ("inactive", "failed", "deactivating"):
+        problems.append((33, "таймер обновления не активен: списки не обновляются"))
+    watchdog = systemd_properties("fw-watchdog.timer", "LoadState", "ActiveState")
+    if watchdog.get("LoadState") == "not-found":
+        print("Сторож правил — не установлен")
+        problems.append((33, "сторож правил не установлен: обнови скрипт (fw-menu → 5 → 2)"))
+    elif watchdog.get("LoadState") == "loaded":
+        if watchdog.get("ActiveState") == "active":
+            print("Сторож правил — активен")
+        else:
+            print("Сторож правил — неактивен")
+            problems.append((33, "сторож правил не запущен: systemctl enable --now fw-watchdog.timer"))
+''', "сторож: строка в статусе")
+
 new_text = text
 for key, replacement in (("menu", menu), ("update", upd)):
     a, b, _ = parts[key]
@@ -5238,6 +5310,52 @@ new_text = replace_once(new_text, "umask 022\n\nif [ \"$(id -u)\" -ne 0 ]; then\
     "umask 022\nFW_VERSION='" + VERSION + "'\n\nif [ \"$(id -u)\" -ne 0 ]; then\n", "версия установщика")
 new_text = replace_once(new_text, "FW=/opt/fw\nMENU=/usr/local/sbin/fw-menu\n",
     "echo \"Nftables-Script, версия $FW_VERSION\"\nFW=/opt/fw\nMENU=/usr/local/sbin/fw-menu\n", "печать версии")
+
+# Сторож правил: служба и таймер ставятся и включаются сами и при установке, и при обновлении.
+new_text = replace_once(new_text, 'TIMER=/etc/systemd/system/fw-update.timer\n',
+    'TIMER=/etc/systemd/system/fw-update.timer\n'
+    'WD_SERVICE=/etc/systemd/system/fw-watchdog.service\n'
+    'WD_TIMER=/etc/systemd/system/fw-watchdog.timer\n', "сторож: пути в установщике")
+new_text = replace_once(new_text, "if ! printf '%s  %s\\n%s  %s\\n%s  %s\\n' \\\n",
+    "cat > \"$stage/fw-watchdog.service\" <<'FW_WATCHDOG_SERVICE_FILE'\n"
+    "[Unit]\n"
+    "Description=Check inet fw rules are loaded and restore them if removed\n\n"
+    "[Service]\n"
+    "Type=oneshot\n"
+    "Nice=10\n"
+    "ExecStart=/opt/fw/update-fw.sh --watchdog\n"
+    "FW_WATCHDOG_SERVICE_FILE\n\n"
+    "cat > \"$stage/fw-watchdog.timer\" <<'FW_WATCHDOG_TIMER_FILE'\n"
+    "[Unit]\n"
+    "Description=Every 5 minutes check inet fw rules are in place\n\n"
+    "[Timer]\n"
+    "OnBootSec=3min\n"
+    "OnUnitActiveSec=5min\n"
+    "AccuracySec=30s\n\n"
+    "[Install]\n"
+    "WantedBy=timers.target\n"
+    "FW_WATCHDOG_TIMER_FILE\n\n"
+    "if ! printf '%s  %s\\n%s  %s\\n%s  %s\\n' \\\n", "сторож: юниты в установщике")
+new_text = replace_once(new_text, '  systemctl daemon-reload </dev/null\n  if [ -f "$FW/v2dat" ]; then\n',
+    '  install -m 0644 "$stage/fw-watchdog.service" "$WD_SERVICE"\n'
+    '  install -m 0644 "$stage/fw-watchdog.timer" "$WD_TIMER"\n'
+    '  systemctl daemon-reload </dev/null\n'
+    '  if systemctl enable fw-watchdog.timer </dev/null >/dev/null 2>&1 && systemctl restart fw-watchdog.timer </dev/null >/dev/null 2>&1; then\n'
+    "    echo 'Сторож правил включён: раз в 5 минут проверяет, что правила на месте, и возвращает их, если их сняли.'\n"
+    '  else\n'
+    "    echo 'WARN: не удалось включить сторож правил: systemctl enable --now fw-watchdog.timer' >&2\n"
+    '  fi\n'
+    '  if [ -f "$FW/v2dat" ]; then\n', "сторож: обновление")
+new_text = replace_once(new_text, 'systemctl daemon-reload </dev/null\n\nif [ "$HOOK" = prerouting ]; then\n',
+    'install -m 0644 "$stage/fw-watchdog.service" "$WD_SERVICE"\n'
+    'install -m 0644 "$stage/fw-watchdog.timer" "$WD_TIMER"\n'
+    'systemctl daemon-reload </dev/null\n'
+    'if systemctl enable fw-watchdog.timer </dev/null >/dev/null 2>&1 && systemctl restart fw-watchdog.timer </dev/null >/dev/null 2>&1; then\n'
+    "  echo 'Сторож правил включён: раз в 5 минут проверяет, что правила на месте, и возвращает их, если их сняли.'\n"
+    'else\n'
+    "  echo 'WARN: не удалось включить сторож правил: systemctl enable --now fw-watchdog.timer' >&2\n"
+    'fi\n\n'
+    'if [ "$HOOK" = prerouting ]; then\n', "сторож: новая установка")
 
 new_hashes = {}
 for key, marker in (("update", "FW_UPDATER_FILE"), ("menu", "FW_MENU_FILE"), ("seed", "FW_SEED_FILE")):

@@ -4,7 +4,7 @@ bash <<'INSTALL_FW'
 # Без диалога: FW_GEO_PORTS="443 8443" FW_PANEL_IP="203.0.113.10" FW_DEFAULT_ASN=да|нет FW_BLOCKLIST_SSH=да|нет
 set -euo pipefail
 umask 022
-FW_VERSION='1.10.0'
+FW_VERSION='1.11.0'
 
 if [ "$(id -u)" -ne 0 ]; then
   echo 'Запусти блок от root.' >&2
@@ -21,6 +21,8 @@ FW=/opt/fw
 MENU=/usr/local/sbin/fw-menu
 SERVICE=/etc/systemd/system/fw-update.service
 TIMER=/etc/systemd/system/fw-update.timer
+WD_SERVICE=/etc/systemd/system/fw-watchdog.service
+WD_TIMER=/etc/systemd/system/fw-watchdog.timer
 NFT_DROPIN=/etc/systemd/system/nftables.service.d/10-fw-restore.conf
 
 if [ -f "$FW/fw.conf" ] && [ -x "$FW/update-fw.sh" ]; then
@@ -82,6 +84,36 @@ MODE=apply; [ "$DRY" = 1 ] && MODE=dry
 ERRLOG=$DIR/errors.log
 # note "WARN: …" или "ERR: …": в stderr и в журнал ошибок (fw-menu → 1 → 3 «Журнал ошибок»).
 logline() { printf '%s %s %s\n' "$(date '+%F %T')" "$MODE" "$1" >> "$ERRLOG" 2>/dev/null || true; }
+# Сторож (update-fw.sh --watchdog, раз в 5 минут от fw-watchdog.timer): если цепочку inet fw input кто-то снёс
+# (nft flush ruleset и т.п.), возвращает правила из fw.nft. Молчит, пока идёт применение или обновление,
+# и когда автообновление выключено вручную (или установка удалена).
+if [ "${1:-}" = "--watchdog" ]; then
+  MODE=watchdog
+  wd_ok() { nft -j list chain inet fw input 2>/dev/null | grep -q '"rule"'; }
+  wd_ok && exit 0
+  systemctl is-enabled --quiet fw-update.timer 2>/dev/null || exit 0
+  [ -s "$CACHE" ] || exit 0
+  for state in "$DIR"/.rollback-*; do [ ! -d "$state" ] || exit 0; done
+  exec 9<"$DIR" || exit 0
+  flock -n -x 9 || exit 0
+  exec 8>"$DIR/.apply.lock" || exit 0
+  flock -n -x 8 || exit 0
+  wd_ok && exit 0
+  [ -e "$ERRLOG" ] || ( umask 077; : > "$ERRLOG" ) 2>/dev/null
+  if err=$(nft -f "$CACHE" 2>&1) && wd_ok; then
+    msg="правила inet fw пропали, сторож вернул их из fw.nft"
+    if systemctl is-active --quiet docker 2>/dev/null; then
+      msg="$msg. Если у контейнеров пропала сеть, перезапусти Docker: его правила могли пропасть вместе с нашими"
+    fi
+    echo "$msg"; logline "WARN: $msg"
+    logger -t fw-watchdog -p auth.warning "$msg" 2>/dev/null || true
+    exit 0
+  fi
+  msg="правила inet fw пропали, сторож не смог их вернуть: ${err:-правила не появились}"
+  echo "$msg" >&2; logline "ERR: $msg"
+  logger -t fw-watchdog -p auth.err "$msg" 2>/dev/null || true
+  exit 1
+fi
 WARN_LOG=$(mktemp) || WARN_LOG=/dev/null
 trap 'rm -f "$WARN_LOG"' EXIT
 note() {
@@ -1199,6 +1231,8 @@ LOCAL_CONFIG = DIRECTORY / "local.conf"
 MENU_FILE = Path("/usr/local/sbin/fw-menu")
 SERVICE_FILE = Path("/etc/systemd/system/fw-update.service")
 TIMER_FILE = Path("/etc/systemd/system/fw-update.timer")
+WATCHDOG_SERVICE_FILE = Path("/etc/systemd/system/fw-watchdog.service")
+WATCHDOG_TIMER_FILE = Path("/etc/systemd/system/fw-watchdog.timer")
 NFT_DROPIN = Path("/etc/systemd/system/nftables.service.d/10-fw-restore.conf")
 SCHEDULE_FILE = TIMER_FILE.with_name(TIMER_FILE.name + ".d") / "10-fw-menu-schedule.conf"
 SETTING_FILES = ("fw.conf", "local.conf", "extra.txt", "trusted.txt", "trusted.local.txt",
@@ -3220,6 +3254,16 @@ def status_body(problems):
     timer = show_schedule_status()
     if timer.get("ActiveState") in ("inactive", "failed", "deactivating"):
         problems.append((33, "таймер обновления не активен: списки не обновляются"))
+    watchdog = systemd_properties("fw-watchdog.timer", "LoadState", "ActiveState")
+    if watchdog.get("LoadState") == "not-found":
+        print("Сторож правил — не установлен")
+        problems.append((33, "сторож правил не установлен: обнови скрипт (fw-menu → 5 → 2)"))
+    elif watchdog.get("LoadState") == "loaded":
+        if watchdog.get("ActiveState") == "active":
+            print("Сторож правил — активен")
+        else:
+            print("Сторож правил — неактивен")
+            problems.append((33, "сторож правил не запущен: systemctl enable --now fw-watchdog.timer"))
     print("\nЗагруженные правила (счётчики с момента последнего применения правил)", flush=True)
     table = subprocess.run(["nft", "-j", "list", "table", "inet", "fw"],
                            text=True, capture_output=True, check=False)
@@ -5252,13 +5296,15 @@ def uninstall():
         installed_files.append(NFT_DROPIN)
     if SCHEDULE_FILE.is_file():
         installed_files.append(SCHEDULE_FILE)
+    installed_files.extend(path for path in (WATCHDOG_SERVICE_FILE, WATCHDOG_TIMER_FILE) if path.is_file())
     for path in installed_files:
         shutil.copy2(path, backup / path.name)
-    enabled_units = [unit for unit in ("fw-update.service", "fw-update.timer")
+    enabled_units = [unit for unit in ("fw-update.service", "fw-update.timer", "fw-watchdog.timer")
                      if run("systemctl", "is-enabled", "--quiet", unit)]
     timer_active = run("systemctl", "is-active", "--quiet", "fw-update.timer")
     restore = write_uninstall_restore(backup, installed_files, keep_guard, enabled_units, timer_active)
     try:
+        subprocess.run(["systemctl", "disable", "--now", "fw-watchdog.timer"], check=False, capture_output=True)
         subprocess.run(["systemctl", "disable", "--now", "fw-update.timer", "fw-update.service"], check=True)
         fd = os.open(DIRECTORY, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -5338,7 +5384,7 @@ def show_error_log():
 
 import hashlib
 
-FW_VERSION = "1.10.0"
+FW_VERSION = "1.11.0"
 FW_REPO = "J0ll1er/Nftables-Script"
 HASH_LINE = re.compile(r"^\s*sha256 fw-install\.sh:\s*([0-9a-fA-F]{64})\s*$", re.MULTILINE)
 BACKUP_ROOT = Path("/root/fw-rollbacks")
@@ -7525,9 +7571,32 @@ Persistent=true
 WantedBy=timers.target
 FW_TIMER_FILE
 
+cat > "$stage/fw-watchdog.service" <<'FW_WATCHDOG_SERVICE_FILE'
+[Unit]
+Description=Check inet fw rules are loaded and restore them if removed
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/opt/fw/update-fw.sh --watchdog
+FW_WATCHDOG_SERVICE_FILE
+
+cat > "$stage/fw-watchdog.timer" <<'FW_WATCHDOG_TIMER_FILE'
+[Unit]
+Description=Every 5 minutes check inet fw rules are in place
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+FW_WATCHDOG_TIMER_FILE
+
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    'd7c56ea9005c214a79caf46f3afc0b6d3c23c7cc5f9adaac6eeb12480eab161c' "$stage/update-fw.sh" \
-    '389fef18e7c3e86635c09a2f3098f4d59d91624f8b6f20c2cd68b5c4a7f9ac5e' "$stage/fw-menu" \
+    '20d219fa2d819e4615f4c589445c991b296f197e8aa097b51817a217e95274ec' "$stage/update-fw.sh" \
+    '664a458187b5242bb513048940766bc836556ee0c66795e4db9c04e5bb54cd09' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1
@@ -7633,7 +7702,14 @@ if [ "$mode" = upgrade ]; then
     install -m 0644 "$stage/nftables-restore.conf" "$NFT_DROPIN"
   fi
   if [ ! -f "$TIMER" ]; then install -m 0644 "$stage/fw-update.timer" "$TIMER"; fi
+  install -m 0644 "$stage/fw-watchdog.service" "$WD_SERVICE"
+  install -m 0644 "$stage/fw-watchdog.timer" "$WD_TIMER"
   systemctl daemon-reload </dev/null
+  if systemctl enable fw-watchdog.timer </dev/null >/dev/null 2>&1 && systemctl restart fw-watchdog.timer </dev/null >/dev/null 2>&1; then
+    echo 'Сторож правил включён: раз в 5 минут проверяет, что правила на месте, и возвращает их, если их сняли.'
+  else
+    echo 'WARN: не удалось включить сторож правил: systemctl enable --now fw-watchdog.timer' >&2
+  fi
   if [ -f "$FW/v2dat" ]; then
     mv -f "$FW/v2dat" "$backup/v2dat"
     echo 'v2dat больше не нужен: геобазу разбирает сам скрипт. Файл перенесён в резервную копию.'
@@ -7823,7 +7899,14 @@ install -m 0644 "$stage/fw-update.timer" "$TIMER"
 install -m 0644 "$stage/nftables-restore.conf" "$FW/nftables-restore.conf"
 install -d -m 0755 "${NFT_DROPIN%/*}"
 install -m 0644 "$stage/nftables-restore.conf" "$NFT_DROPIN"
+install -m 0644 "$stage/fw-watchdog.service" "$WD_SERVICE"
+install -m 0644 "$stage/fw-watchdog.timer" "$WD_TIMER"
 systemctl daemon-reload </dev/null
+if systemctl enable fw-watchdog.timer </dev/null >/dev/null 2>&1 && systemctl restart fw-watchdog.timer </dev/null >/dev/null 2>&1; then
+  echo 'Сторож правил включён: раз в 5 минут проверяет, что правила на месте, и возвращает их, если их сняли.'
+else
+  echo 'WARN: не удалось включить сторож правил: systemctl enable --now fw-watchdog.timer' >&2
+fi
 
 if [ "$HOOK" = prerouting ]; then
   echo 'Inbound опубликован из Docker-контейнера: фильтр ставится на prerouting.'

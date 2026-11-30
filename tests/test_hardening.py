@@ -156,6 +156,9 @@ class EarlyUnit(unittest.TestCase):
                 (fw / "fw.nft").write_text("rules\n")
             if rollback:
                 (fw / (".rollback-" + "a" * 32)).mkdir()
+            updater = fw / "update-fw.sh"
+            updater.write_text('#!/bin/sh\necho "$*" >> %s/updater_calls\n' % base)
+            updater.chmod(0o755)
             stubs = base / "stubs"
             stubs.mkdir()
             (stubs / "systemctl").write_text("#!/bin/sh\nexit %d\n" % (0 if enabled else 1))
@@ -177,6 +180,14 @@ class EarlyUnit(unittest.TestCase):
         self.assertTrue(any(c.startswith("-f ") for c in calls), calls)
         self.assertLess([i for i, c in enumerate(calls) if c.startswith("-c -f")][0],
                         [i for i, c in enumerate(calls) if c.startswith("-f ")][0])
+
+    def test_saved_blocklist_is_loaded_after_the_snapshot_if_the_updater_knows_how(self):
+        # Находка 14: снимок хранит список blocklist.de на момент полного обновления, кэш свежее.
+        import subprocess
+        unit = self.unit()
+        line = next(l for l in unit.splitlines() if l.startswith("ExecStart="))
+        self.assertIn("--blocklist-cache", line)
+        self.assertRegex(line, r"grep -q -- --blocklist-cache /opt/fw/update-fw\.sh")
 
     def test_bad_snapshot_is_not_loaded_and_does_not_fail_the_boot(self):
         code, calls = self.run_command(bad=True)

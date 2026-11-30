@@ -107,6 +107,21 @@ class Watchdog(unittest.TestCase):
         self.assertRegex((self.fw / "errors.log").read_text(), r"watchdog ERR: правила inet fw пропали, сторож не смог")
         self.assertIn("-p auth.err", self.read("logger_calls"))
 
+    def test_restore_reloads_the_saved_blocklist_afterwards(self):
+        # Находка 14: снимок хранит blocklist.de на момент полного обновления; после восстановления грузим свежий кэш.
+        (self.fw / "fw.conf").write_text('GEO_PORTS="443"\nHOOK="input"\n')
+        (self.fw / "scanner-cache").mkdir()
+        (self.fw / "scanner-cache" / "blocklist_ssh").write_text("198.51.100.7\n")
+        result = self.run_watchdog(STUB_CHAIN="missing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.read("nft_calls")
+        self.assertLess(calls.index("-f "), calls.index("list set inet fw bl4"),
+                        "список должен грузиться после восстановления правил (и без занятых замков)")
+
+    def test_failed_blocklist_reload_does_not_fail_the_restore(self):
+        result = self.run_watchdog(STUB_CHAIN="missing")  # fw.conf нет: загрузка кэша обязана тихо уступить
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_same_failure_is_reported_once_not_every_five_minutes(self):
         # Находка 15: битый fw.nft писал ошибку в журнал и в syslog при каждом запуске сторожа.
         first = self.run_watchdog(STUB_CHAIN="missing", STUB_RESTORE_FAIL="1")

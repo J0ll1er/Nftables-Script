@@ -44,6 +44,30 @@ class Refresh(unittest.TestCase):
         calls = (base / "systemctl_calls").read_text()
         self.assertIn("stop fw-blocklist-*.timer", calls)
 
+    def test_cache_mode_loads_the_saved_list_without_network(self):
+        # Находка 14: после восстановления из снимка наборы blocklist.de старше последнего обновления.
+        text, rules, armed, cache, base = self.run_case("blc_ok", "", "--blocklist-cache",
+                                                         TEST_BL_CACHE=LIST, TEST_BL_CACHE_AGE_HOURS="7")
+        self.assertRegex(rules, r"add element inet fw bl4 \{ 198\.51\.100\.7,198\.51\.100\.8 \}")
+        self.assertRegex(rules, r"add element inet fw bl6 \{ 2001:db8:5::1 \}")
+        self.assertFalse((base / "blocklist_calls").exists(), "из кэша без сети")
+        self.assertEqual(armed, "", "цепочку таймеров этот режим не трогает")
+        self.assertEqual(cache.strip(), LIST.strip(), "кэш не перезаписывается")
+
+    def test_cache_mode_ignores_a_cache_that_is_too_old(self):
+        text, rules, armed, cache, _ = self.run_case("blc_old", "", "--blocklist-cache",
+                                                      TEST_BL_CACHE=LIST, TEST_BL_CACHE_AGE_HOURS="100")
+        self.assertEqual(rules, "")
+
+    def test_cache_mode_without_a_cache_does_nothing(self):
+        text, rules, armed, cache, _ = self.run_case("blc_none", "", "--blocklist-cache")
+        self.assertEqual((rules, armed), ("", ""))
+
+    def test_cache_mode_respects_manual_off(self):
+        text, rules, armed, cache, _ = self.run_case("blc_off", "", "--blocklist-cache", TEST_BL_CACHE=LIST,
+                                                      TEST_BL_CACHE_AGE_HOURS="7", STUB_TIMER_ENABLED="1")
+        self.assertEqual(rules, "")
+
     def test_switched_off_does_nothing(self):
         text, rules, armed, cache, _ = self.run_case("blr_off", "BLOCKLIST_SSH=0", "--blocklist")
         self.assertEqual((rules, armed, cache), ("", "", ""))

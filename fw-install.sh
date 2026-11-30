@@ -90,6 +90,8 @@ CACHE=$DIR/fw.nft
 SCAN_CACHE=$DIR/scanner-cache
 DRY=0; [ "${1:-}" = "--dry" ] && DRY=1
 BL_ONLY=0; [ "${1:-}" = "--blocklist" ] && BL_ONLY=1
+# --blocklist-cache: загрузить сохранённый список blocklist.de в уже работающие правила, без сети (после восстановления из снимка).
+BL_CACHE_ONLY=0; [ "${1:-}" = "--blocklist-cache" ] && { BL_ONLY=1; BL_CACHE_ONLY=1; }
 PENDING=${FW_PENDING:-0}; [ "$PENDING" = 0 ] || [ "$PENDING" = 1 ] || exit 2
 MODE=apply; [ "$DRY" = 1 ] && MODE=dry
 ERRLOG=$DIR/errors.log
@@ -121,6 +123,10 @@ if [ "${1:-}" = "--watchdog" ]; then
     fi
     echo "$msg"; logline "WARN: $msg"
     logger -t fw-watchdog -p auth.warning "$msg" 2>/dev/null || true
+    # Снимок хранит blocklist.de на момент полного обновления: догружаем более свежий сохранённый список.
+    # Замки отпускаем: этот режим берёт их сам. Неудача здесь восстановление не портит.
+    flock -u 8 2>/dev/null || true; flock -u 9 2>/dev/null || true
+    "$DIR/update-fw.sh" --blocklist-cache >/dev/null 2>&1 || true
     exit 0
   fi
   msg="правила inet fw пропали, сторож не смог их вернуть: ${err:-правила не появились}"
@@ -554,7 +560,7 @@ schedule_blocklist() {
 if [ "$BL_ONLY" = 1 ]; then
   [ "$BLOCKLIST_SSH" = 1 ] || exit 0
   if [ "${BL_LOCK_BUSY:-0}" = 1 ]; then
-    echo "Идёт применение правил, список обновится позже"; schedule_blocklist; exit 0
+    echo "Идёт применение правил, список обновится позже"; [ "$BL_CACHE_ONLY" = 1 ] || schedule_blocklist; exit 0
   fi
   systemctl is-enabled --quiet fw-update.timer 2>/dev/null || exit 0   # автообновление выключено вручную
   for state in "$DIR"/.rollback-*; do [ ! -d "$state" ] || { echo "Идёт применение правил, список обновится позже"; exit 0; }; done
@@ -562,7 +568,10 @@ if [ "$BL_ONLY" = 1 ]; then
     echo "Правила blocklist.de ещё не загружены, список обновится при полном обновлении"; exit 0
   fi
   BL_CACHE=$SCAN_CACHE/blocklist_ssh
-  if ! fetch_blocklist "$TMP/bl_new" || ! growth_ok "$TMP/bl_new" "$BL_CACHE" "blocklist.de SSH"; then
+  if [ "$BL_CACHE_ONLY" = 1 ]; then
+    bl_younger_than "$BL_CACHE" "$BLOCKLIST_MAX_AGE_MIN" || exit 0   # нет свежего кэша: остаётся список из снимка
+    cat "$BL_CACHE" > "$TMP/bl_new" || exit 0
+  elif ! fetch_blocklist "$TMP/bl_new" || ! growth_ok "$TMP/bl_new" "$BL_CACHE" "blocklist.de SSH"; then
     note "WARN: список blocklist.de недоступен или подозрителен, оставляю прежний"
     schedule_blocklist; exit 0
   fi
@@ -575,6 +584,7 @@ if [ "$BL_ONLY" = 1 ]; then
   } > "$TMP/bl.nft"
   nft -c -f "$TMP/bl.nft" || fail_keep "nft -c не принял список blocklist.de"
   nft -f "$TMP/bl.nft" || fail_keep "nft не применил список blocklist.de"
+  if [ "$BL_CACHE_ONLY" = 1 ]; then echo "blocklist.de SSH загружен из кэша: $(cat "$TMP/bl4" "$TMP/bl6" | wc -l) адр."; exit 0; fi
   mkdir -p "$SCAN_CACHE" || fail_save "не создался каталог кэша списков"
   staged_cache=$(mktemp "$SCAN_CACHE/.new.XXXXXXXX") || fail_save "не создался временный файл для blocklist.de"
   if ! cat "$TMP/bl_new" > "$staged_cache" || ! mv -fT "$staged_cache" "$BL_CACHE"; then
@@ -7699,7 +7709,7 @@ Type=oneshot
 RemainAfterExit=yes
 # Пропускает загрузку, если автообновление выключено вручную, нет снимка, идёт незавершённое применение
 # или правила уже загружены. Битый снимок не загружается и загрузку системы не ломает.
-ExecStart=-/bin/sh -c 'systemctl is-enabled --quiet fw-update.timer || exit 0; [ -s /opt/fw/fw.nft ] || exit 0; for s in /opt/fw/.rollback-*; do [ ! -d "$$s" ] || exit 0; done; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; /usr/sbin/nft -c -f /opt/fw/fw.nft && /usr/sbin/nft -f /opt/fw/fw.nft'
+ExecStart=-/bin/sh -c 'systemctl is-enabled --quiet fw-update.timer || exit 0; [ -s /opt/fw/fw.nft ] || exit 0; for s in /opt/fw/.rollback-*; do [ ! -d "$$s" ] || exit 0; done; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; /usr/sbin/nft -c -f /opt/fw/fw.nft && /usr/sbin/nft -f /opt/fw/fw.nft && { grep -q -- --blocklist-cache /opt/fw/update-fw.sh 2>/dev/null && /opt/fw/update-fw.sh --blocklist-cache; true; }'
 
 [Install]
 WantedBy=multi-user.target
@@ -7731,7 +7741,7 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '5158213555d48ebcdc64cbe3b1d979bab7c7db2bab0f0a23cac016cd4409c77b' "$stage/update-fw.sh" \
+    '4266207c7a0b8d213397713d55074e07aef29b9c96771759b63b5e3f9ff6fde3' "$stage/update-fw.sh" \
     'f87c8069eb02e0b2d2b954145ed00996ec3d1d641ea527f95d8bfc47cf317937' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2

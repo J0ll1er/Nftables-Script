@@ -192,6 +192,39 @@ class UpdaterLimits(unittest.TestCase):
         self.assertIn("ИТОГ: ОШИБКА", result.stdout + result.stderr)
         self.assertNotIn("curl: (", result.stdout + result.stderr)
 
+    def run_failing(self, name, **env):
+        result = subprocess.run(["bash", str(ROOT / "tests/run_updater.sh"), name, "--dry"],
+                                cwd=ROOT, env={**os.environ, **env}, text=True, capture_output=True)
+        return result.stdout + result.stderr
+
+    def test_trusted_zero_prefix_is_refused(self):
+        # Находка 6: ручная правка trusted.txt на 0.0.0.0/0 открывала бы сервер всем.
+        output = self.run_failing("trusted_zero", TEST_TRUSTED="0.0.0.0/0")
+        self.assertIn("ИТОГ: ОШИБКА", output)
+        self.assertIn("слишком широкая сеть", output)
+
+    def test_lan_allow_too_wide_is_refused(self):
+        output = self.run_failing("lan_wide", TEST_LAN="::/0")
+        self.assertIn("ИТОГ: ОШИБКА", output)
+        self.assertIn("слишком широкая сеть", output)
+
+    def test_ordinary_corporate_network_in_trusted_is_fine(self):
+        output, _ = self.run_case("trusted_slash8", TEST_TRUSTED="10.0.0.0/8")
+        self.assertNotIn("ОШИБКА", output)
+
+    def test_mapped_ipv4_in_trusted_is_not_lost(self):
+        # Находка 16: ::ffff:a.b.c.d раньше пропадал из trusted без единого слова.
+        output, snapshot = self.run_case("trusted_mapped", TEST_LAN="", TEST_TRUSTED="::ffff:203.0.113.5",
+                                         SCEN_LIST_CONTENT="203.0.113.0/24")
+        rules = snapshot.read_text()
+        self.assertIn("203.0.113.5", re.search(r"set tr4.*?\n  }", rules, re.S).group())
+        self.assertNotIn("203.0.113.0/24", re.search(r"set sc4.*?\n  }", rules, re.S).group())
+
+    def test_mapped_ipv4_with_prefix_is_refused_with_a_reason(self):
+        output = self.run_failing("trusted_mapped_net", TEST_TRUSTED="::ffff:203.0.113.0/120")
+        self.assertIn("ИТОГ: ОШИБКА", output)
+        self.assertIn("IPv4", output)
+
     def test_trusted_overlap_is_info_not_warning(self):
         output, _ = self.run_case("overlap_info", TEST_LAN="", TEST_TRUSTED="203.0.113.5",
                                   SCEN_LIST_CONTENT="203.0.113.0/24")
@@ -234,6 +267,108 @@ class UpdaterLimits(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((fw / (".rollback-" + token)).is_dir())
         self.assertTrue((fw / "fw.nft.pending").is_file())
+
+    def run_with_menu_stub(self, name, stub_body, dirs, drop_conf=(), extra_env=None, args=(), hold_lock=False):
+        _, snapshot = self.run_case(name)
+        fw = snapshot.parent / "fw"
+        conf = fw / "fw.conf"
+        conf.write_text("".join(line for line in conf.read_text().splitlines(True)
+                                if not any(line.startswith(key + "=") for key in drop_conf)))
+        for item in dirs:
+            (fw / item).mkdir()
+        stub = snapshot.parent / "fw-menu-stub"
+        stub.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$STUB_DIR/menu_calls\"\n" + stub_body)
+        stub.chmod(0o755)
+        script = fw / "update-fw.sh"
+        script.write_text(script.read_text().replace("/usr/local/sbin/fw-menu", str(stub)))
+        env = {**os.environ, "STUB_DIR": str(snapshot.parent),
+               "GEO_DAT": str(snapshot.parent / "geo.dat"),
+               "PATH": str(snapshot.parent / "stubs") + os.pathsep + os.environ["PATH"], **(extra_env or {})}
+        if hold_lock:
+            import fcntl
+            (snapshot.parent / "stubs" / "flock").unlink()  # настоящий flock вместо заглушки
+            (fw / ".apply.lock").touch()
+            holder = os.open(fw / ".apply.lock", os.O_RDWR)
+            fcntl.flock(holder, fcntl.LOCK_EX)
+        try:
+            result = subprocess.run([str(script), *args], env=env, text=True, capture_output=True, timeout=60)
+        finally:
+            if hold_lock:
+                os.close(holder)
+        return result, snapshot.parent / "menu_calls"
+
+    def test_foreign_rollback_dir_name_is_ignored_not_looped_on(self):
+        # Находка 5: каталог с чужим именем раньше гонял цикл отката бесконечно.
+        result, calls = self.run_with_menu_stub("foreign_rollback", "exit 1\n", [".rollback-notatoken"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(calls.exists(), "меню не должно вызываться для чужого имени")
+
+    def test_rollback_that_leaves_the_dir_stops_the_update(self):
+        token = "c" * 32
+        result, calls = self.run_with_menu_stub("stubborn_rollback", "exit 0\n", [".rollback-" + token])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls.read_text().strip().count("--rollback"), 1, "повторять откат бесконечно нельзя")
+        self.assertIn("остался", result.stderr)
+
+    def test_missing_geo_settings_fall_back_to_defaults(self):
+        # Находка 11: старый fw.conf без этих строк раньше обрывал обновление молча (set -u).
+        result, _ = self.run_with_menu_stub("conf_defaults", "exit 0\n", [], drop_conf=("GEO_TAG", "MIN_RU"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        script = (ROOT / "build" / "update-fw.sh").read_text()
+        self.assertIn('ZKEEN_URL="${ZKEEN_URL:-', script)
+
+    def test_unexpected_stop_is_recorded_as_error(self):
+        result, calls = self.run_with_menu_stub("conf_broken", "exit 0\n", [], drop_conf=("GEO_PORTS",))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((calls.parent / "fw" / "last-result").read_text().strip(), "error")
+
+    def test_blocklist_refresh_never_rolls_back_a_pending_apply(self):
+        # Находка 12: --blocklist, запущенный пока меню ждёт подтверждения, откатывал чужое применение.
+        token = "e" * 32
+        result, calls = self.run_with_menu_stub("bl_no_rollback", "exit 0\n", [".rollback-" + token],
+                                                args=("--blocklist",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(calls.exists(), "блоклист не должен вызывать откат")
+
+    def test_blocklist_refresh_keeps_its_chain_when_apply_lock_is_busy(self):
+        result, calls = self.run_with_menu_stub("bl_busy", "exit 0\n", [], args=("--blocklist",), hold_lock=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        armed = (calls.parent / "systemd_run_calls")
+        self.assertTrue(armed.exists() and "--on-active=6h" in armed.read_text(), "цепочка таймеров оборвалась")
+
+    def test_inherited_tmp_variable_is_never_deleted(self):
+        # В окружении бывает TMP=/tmp: обработчик выхода не должен удалять то, что создал не он сам.
+        import tempfile
+        with tempfile.TemporaryDirectory() as keep:
+            marker = Path(keep) / "marker"
+            marker.write_text("x")
+            self.run_with_menu_stub("inherited_tmp", "exit 0\n", [], drop_conf=("GEO_PORTS",),
+                                    extra_env={"TMP": keep})
+            self.assertTrue(marker.exists(), "каталог из унаследованного TMP удалён")
+
+    def run_dropin(self, names):
+        import tempfile
+        script = (ROOT / "fw-install.sh").read_text()
+        line = next(l for l in script.splitlines() if l.startswith("ExecStartPost="))
+        command = line[len("ExecStartPost=-/bin/sh -c '"):].rsplit("'", 1)[0].replace("$$", "$")
+        with tempfile.TemporaryDirectory() as tmp:
+            fw = Path(tmp) / "fw"
+            fw.mkdir()
+            for name in names:
+                (fw / name).mkdir()
+            stub = Path(tmp) / "menu"
+            stub.write_text("#!/bin/sh\necho \"$*\" >> " + tmp + "/calls\n")
+            stub.chmod(0o755)
+            command = command.replace("/opt/fw", str(fw)).replace("/usr/local/sbin/fw-menu", str(stub))
+            subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=30)
+            calls = Path(tmp) / "calls"
+            return calls.read_text().split() if calls.exists() else []
+
+    def test_dropin_skips_foreign_rollback_names(self):
+        self.assertEqual(self.run_dropin([".rollback-notatoken", ".rollback-" + "G" * 32]), [])
+
+    def test_dropin_rolls_back_real_token(self):
+        self.assertEqual(self.run_dropin([".rollback-" + "d" * 32]), ["--rollback", "d" * 32])
 
     def test_nftables_dropin_rolls_back_before_loading_rules(self):
         script = (ROOT / "fw-install.sh").read_text()

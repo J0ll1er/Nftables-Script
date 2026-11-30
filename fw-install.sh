@@ -1,4 +1,5 @@
 bash <<'INSTALL_FW'
+fw_install_main() {
 # Файрвол /opt/fw: геофильтр RU, блокировка сканеров, защита порта управления.
 # Один блок и для новой установки, и для обновления существующей.
 # Без диалога: FW_GEO_PORTS="443 8443" FW_PANEL_IP="203.0.113.10" FW_DEFAULT_ASN=да|нет FW_BLOCKLIST_SSH=да|нет
@@ -89,7 +90,8 @@ logline() { printf '%s %s %s\n' "$(date '+%F %T')" "$MODE" "$1" >> "$ERRLOG" 2>/
 # и когда автообновление выключено вручную (или установка удалена).
 if [ "${1:-}" = "--watchdog" ]; then
   MODE=watchdog
-  wd_ok() { nft -j list chain inet fw input 2>/dev/null | grep -q '"rule"'; }
+  # Есть ли в цепочке хоть одно правило: разбор обычного вывода, он не зависит от версии nft (-j отличается).
+  wd_ok() { nft list chain inet fw input 2>/dev/null | awk 'NF && $1 != "table" && $1 != "chain" && $1 != "type" && $1 != "}" { found = 1 } END { exit !found }'; }
   wd_ok && exit 0
   systemctl is-enabled --quiet fw-update.timer 2>/dev/null || exit 0
   [ -s "$CACHE" ] || exit 0
@@ -101,6 +103,7 @@ if [ "${1:-}" = "--watchdog" ]; then
   wd_ok && exit 0
   [ -e "$ERRLOG" ] || ( umask 077; : > "$ERRLOG" ) 2>/dev/null
   if err=$(nft -f "$CACHE" 2>&1) && wd_ok; then
+    rm -f "$DIR/.watchdog-error"
     msg="правила inet fw пропали, сторож вернул их из fw.nft"
     # Подсказка про Docker только если его цепочка в nat тоже пропала (после nft flush ruleset), а не при любом восстановлении.
     if systemctl is-active --quiet docker 2>/dev/null && ! nft list chain ip nat DOCKER >/dev/null 2>&1; then
@@ -111,12 +114,30 @@ if [ "${1:-}" = "--watchdog" ]; then
     exit 0
   fi
   msg="правила inet fw пропали, сторож не смог их вернуть: ${err:-правила не появились}"
+  # Одну и ту же беду (то же сообщение при том же fw.nft) пишем один раз, а не каждые 5 минут.
+  key=$( { printf '%s' "$msg"; cat "$CACHE"; } | sha256sum | cut -d' ' -f1 )
+  [ "$key" != "$(cat "$DIR/.watchdog-error" 2>/dev/null)" ] || exit 1
+  printf '%s\n' "$key" > "$DIR/.watchdog-error" 2>/dev/null || true
   echo "$msg" >&2; logline "ERR: $msg"
   logger -t fw-watchdog -p auth.err "$msg" 2>/dev/null || true
   exit 1
 fi
 WARN_LOG=$(mktemp) || WARN_LOG=/dev/null
-trap 'rm -f "$WARN_LOG"' EXIT
+RESULT_SET=0
+# TMP из окружения не трогаем: on_exit удаляет только каталог, созданный самим скриптом.
+TMP=
+# Любая неожиданная остановка (например, незаданная переменная при set -u) оставляет в last-result «error»,
+# чтобы fw-menu не показывал старое «всё в порядке».
+on_exit() {
+  local rc=$?
+  [ -z "${TMP:-}" ] || rm -rf "$TMP"
+  rm -f "$WARN_LOG"
+  if [ "$rc" -ne 0 ] && [ "$RESULT_SET" = 0 ] && [ "$DRY" = 0 ] && [ "$MODE" != watchdog ]; then
+    printf '%s\n' error > "$DIR/last-result" 2>/dev/null || true
+    logline "ERR: обновление неожиданно остановилось (код $rc)"
+  fi
+}
+trap on_exit EXIT
 note() {
   echo "$1" >&2; logline "$1"
   case "$1" in WARN:*) echo "${1#WARN: }" >> "$WARN_LOG" 2>/dev/null || true ;; esac
@@ -126,7 +147,7 @@ paint() {
   if [ -t "${3:-1}" ] && [ -z "${NO_COLOR:-}" ]; then printf '\033[%sm%s\033[0m\n' "$1" "$2"
   else printf '%s\n' "$2"; fi
 }
-record_result() { [ "$DRY" = 1 ] || printf '%s\n' "$1" > "$DIR/last-result" 2>/dev/null || true; }
+record_result() { RESULT_SET=1; [ "$DRY" = 1 ] || printf '%s\n' "$1" > "$DIR/last-result" 2>/dev/null || true; }
 fail_keep() {
   note "ERR: $1 — правила не тронуты"; record_result error
   if [ "$DRY" = 1 ]; then paint 31 "ИТОГ: ОШИБКА — проверка не прошла, правила не менялись. Причина: $1" 2 >&2
@@ -156,10 +177,13 @@ exec 9<"$DIR" || fail_keep "не открывается $DIR"
 flock -x 9 || fail_keep "не удалось заблокировать обновление"
 # Проверка под lock каталога; перед fw-menu отпускаем его: меню может
 # держать .apply.lock и ждать каталог при сборке pending.
-if [ "$PENDING" = 0 ] && [ "$DRY" = 0 ]; then
+# Обновление одного blocklist.de (--blocklist) чужие применения не откатывает: этим занимается полное обновление.
+if [ "$PENDING" = 0 ] && [ "$DRY" = 0 ] && [ "$BL_ONLY" = 0 ]; then
   while :; do
     rollback_state=
     for state in "$DIR"/.rollback-*; do
+      # Только каталоги с настоящим токеном (32 hex): чужое имя меню не примет, и цикл не кончился бы.
+      [[ "${state##*/.rollback-}" =~ ^[0-9a-f]{32}$ ]] || continue
       if [ -d "$state" ]; then rollback_state=$state; break; fi
     done
     [ -n "$rollback_state" ] || break
@@ -167,13 +191,18 @@ if [ "$PENDING" = 0 ] && [ "$DRY" = 0 ]; then
     note "WARN: найдено неподтверждённое применение, откатываю"
     flock -u 9 || fail_keep "не удалось освободить блокировку обновления"
     /usr/local/sbin/fw-menu --rollback "$token" || fail_keep "не удалось откатить применение"
+    [ ! -d "$rollback_state" ] || fail_keep "каталог отката остался после отката: $rollback_state"
     flock -x 9 || fail_keep "не удалось заблокировать обновление"
   done
 fi
 # Таймерный запуск не меняет правила, пока меню ждёт подтверждения.
 if [ "$PENDING" = 0 ] && [ "$DRY" = 0 ]; then
   exec 8>"$DIR/.apply.lock" || fail_keep "не открылся lock применения"
-  flock -n -x 8 || fail_keep "ручное применение ещё не подтверждено"
+  BL_LOCK_BUSY=0
+  if ! flock -n -x 8; then
+    [ "$BL_ONLY" = 1 ] || fail_keep "ручное применение ещё не подтверждено"
+    BL_LOCK_BUSY=1   # --blocklist: не ошибка, цепочка таймеров продолжится ниже
+  fi
 fi
 # Журнал ошибок: создаётся закрытым, хранит последние ~500 записей.
 [ -e "$ERRLOG" ] || ( umask 077; : > "$ERRLOG" ) 2>/dev/null
@@ -182,6 +211,9 @@ if [ -f "$ERRLOG" ] && [ "$(wc -l < "$ERRLOG")" -gt 500 ]; then
 fi
 source "$DIR/fw.conf"
 [ -f "$DIR/local.conf" ] && source "$DIR/local.conf"
+ZKEEN_URL="${ZKEEN_URL:-https://github.com/jameszeroX/zkeen-ip/releases/latest/download/zkeenip.dat}"
+GEO_TAG="${GEO_TAG:-ru}"; MIN_RU="${MIN_RU:-1000}"
+[ -n "${GEO_PORTS:-}" ] || fail_keep "в fw.conf не задан GEO_PORTS (порты под геофильтром)"
 API_PORTS="${API_PORTS:-}"; API_ALLOW="${API_ALLOW:-}"
 LAN_ALLOW="${LAN_ALLOW-}"
 SSH_RATE_LIMIT="${SSH_RATE_LIMIT:-0}"; SSH_PORTS="${SSH_PORTS-}"
@@ -220,7 +252,7 @@ PY
 TMP=$(mktemp -d) || fail_keep "не удалось создать временный каталог"
 : > "$TMP/wide"
 export FW_WIDE_REPORT="$TMP/wide" FW_WIDE_OK="$DIR/wide-ok.txt"
-trap 'rm -rf "$TMP"; rm -f "$WARN_LOG"' EXIT
+# очистка TMP и WARN_LOG выполняет on_exit
 
 OPENFILTERS="OpenFilters/internet-scanners@main/cidr"
 SCAN_FILES=(
@@ -268,7 +300,8 @@ done
 
 V4='^([0-9]{1,3}\.){3}[0-9]{1,3}(/([1-9]|[12][0-9]|3[0-2]))?$'
 V6='^[0-9a-fA-F]*:[0-9a-fA-F:]*(/([1-9][0-9]?|1[01][0-9]|12[0-8]))?$'
-clean() { sed 's/#.*//; s/[[:space:]]//g' "$@" 2>/dev/null | grep -v '^$'; }
+# ::ffff:a.b.c.d (IPv4 в записи IPv6) приводится к обычному IPv4: иначе он не попал бы ни в один набор.
+clean() { sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\.[0-9]+){3})$/\1/' "$@" 2>/dev/null | grep -v '^$'; }
 split() { clean "$1" | grep -E "$V4" | sort -u > "$2"; clean "$1" | grep -E "$V6" | sort -u > "$3"; }
 
 # Свои списки с GitHub: /opt/fw/sources.txt, на строку одна запись
@@ -510,6 +543,9 @@ schedule_blocklist() {
 }
 if [ "$BL_ONLY" = 1 ]; then
   [ "$BLOCKLIST_SSH" = 1 ] || exit 0
+  if [ "${BL_LOCK_BUSY:-0}" = 1 ]; then
+    echo "Идёт применение правил, список обновится позже"; schedule_blocklist; exit 0
+  fi
   systemctl is-enabled --quiet fw-update.timer 2>/dev/null || exit 0   # автообновление выключено вручную
   for state in "$DIR"/.rollback-*; do [ ! -d "$state" ] || { echo "Идёт применение правил, список обновится позже"; exit 0; }; done
   if ! nft list set inet fw bl4 >/dev/null 2>&1 || ! nft list set inet fw bl6 >/dev/null 2>&1; then
@@ -933,7 +969,7 @@ ddns_resolve
 # Исключить из внешних блокировок сети, которые затрагивают доверенные или LAN.
 printf '%s\n' "$LAN_ALLOW" | tr ' ,' '\n\n' > "$TMP/lan_raw"
 { cat "$TMP/lan_raw" "$TMP/ddns_ips"; cat "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null; } > "$TMP/protected_raw"
-if ! removed=$(python3 - "$TMP/scan_normalized" "$TMP/protected_raw" <<'PY'
+if ! removed=$(python3 - "$TMP/scan_normalized" "$TMP/protected_raw" 2>"$TMP/overlap.err" <<'PY'
 import ipaddress
 from pathlib import Path
 import re
@@ -943,8 +979,19 @@ blocked, protected = map(Path, sys.argv[1:])
 # Любая другая строка, не похожая на адрес, по-прежнему останавливает обновление.
 HOST = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 try:
-    allowed = [ipaddress.ip_network(value) for line in protected.read_text().splitlines()
-               if (value := line.partition('#')[0].strip()) and not HOST.match(value.lower())]
+    allowed = []
+    for line in protected.read_text().splitlines():
+        value = line.partition('#')[0].strip()
+        if not value or HOST.match(value.lower()):
+            continue
+        net = ipaddress.ip_network(value)
+        if net.version == 6 and net.network_address.ipv4_mapped is not None:
+            if '/' in value:
+                raise ValueError(f"{value}: запиши адрес в обычном виде IPv4, без ::ffff:")
+            net = ipaddress.ip_network(str(net.network_address.ipv4_mapped))
+        if net.prefixlen < (4 if net.version == 4 else 7):
+            raise ValueError(f"слишком широкая сеть в trusted/LAN_ALLOW: {value}")
+        allowed.append(net)
     lines = blocked.read_text().splitlines()
     kept = [line for line in lines if not any(
         (network := ipaddress.ip_network(line)).version == safe.version and network.overlaps(safe)
@@ -954,7 +1001,7 @@ try:
 except (OSError, ValueError) as error:
     sys.exit(str(error))
 PY
-); then fail_keep "не удалось проверить пересечения списков"; fi
+); then fail_keep "не удалось проверить пересечения списков: $(head -c 300 "$TMP/overlap.err" 2>/dev/null)"; fi
 [ "$removed" -eq 0 ] || note "INFO: из списков сканеров удалено пересечений с trusted/LAN_ALLOW: $removed"
 split "$TMP/scan_normalized" "$TMP/sc4" "$TMP/sc6"
 
@@ -998,7 +1045,7 @@ stat_set() {
 # Порты SSH: из sshd -T (действующая настройка), иначе из sshd_config, иначе 22.
 ssh_ports_detect() {
   local found
-  found=$(sshd -T 2>/dev/null | awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }' | sort -un | tr '\n' ' ')
+  found=$(timeout 5 sshd -T 2>/dev/null | awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }' | sort -un | tr '\n' ' ')
   [ -n "$found" ] || found=$(awk 'tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2 }' /etc/ssh/sshd_config 2>/dev/null | sort -un | tr '\n' ' ')
   echo "${found:-22}"
 }
@@ -1271,6 +1318,8 @@ def parse_network(value):
     network = ipaddress.ip_network(value)
     if network.prefixlen == 0:
         raise ValueError("сеть /0 открыла бы доступ всем адресам")
+    if network.prefixlen < (4 if network.version == 4 else 7):
+        raise ValueError("слишком широкая сеть: она открыла бы доступ почти всем адресам")
     return network
 
 
@@ -2151,11 +2200,34 @@ def rule_kind(rule):
 
 def rule_rate(expressions):
     """Допустимое число новых подключений в минуту из правила с meter (None, если правило другое)."""
+    def find_limit(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("limit"), dict):
+                return node["limit"]
+            nodes = node.values()
+        elif isinstance(node, list):
+            nodes = node
+        else:
+            return None
+        for child in nodes:
+            found = find_limit(child)
+            if found is not None:
+                return found
+        return None
+
     for expression in expressions:
-        limit = ((expression.get("meter") or {}).get("stmt") or {}).get("limit")
-        if limit:
-            return limit.get("rate")
+        limit = find_limit((expression.get("meter") or {}).get("stmt")) if isinstance(expression, dict) else None
+        if limit is None:
+            continue
+        rate, per = limit.get("rate"), limit.get("per", "minute")
+        if not str(rate).isdigit():
+            return None
+        return int(rate) * 60 if per == "second" else int(rate) if per == "minute" else None
     return None
+
+
+def rate_phrase(rate):
+    return f"не больше {rate} новых подключений в минуту" if rate else "число новых подключений в минуту ограничено"
 
 
 def rule_counter(rule):
@@ -2300,8 +2372,8 @@ def explain_rules(items):
                                      "(перебирали SSH за последние 48 часов) отбрасываются. "
                                      "Список обновляется каждые 6 часов и при суточном обновлении правил" + (f", обновлён {updated}." if updated else "."), group))
         elif kind == "ssh_rate":
-            steps.append(CountedStep(f"{ports_phrase(group['ports'], 'SSH, порт', 'SSH, порты')}: с одного адреса не больше "
-                                     f"{group['rate']} новых подключений в минуту, лишние отбрасываются. "
+            steps.append(CountedStep(f"{ports_phrase(group['ports'], 'SSH, порт', 'SSH, порты')}: с одного адреса "
+                                     f"{rate_phrase(group['rate'])}, лишние отбрасываются. "
                                      "Открытые сессии это не затрагивает.", group))
         elif kind == "non_ru":
             steps.append(CountedStep(f"{ports_phrase(group['ports'], 'Порт', 'Порты')} ({protocols_phrase(group['protocols'])}): "
@@ -3145,7 +3217,7 @@ def short_step(group):
     if kind == "blocklist":
         return f"SSH, порт {ports}: адреса из blocklist.de блокируются"
     if kind == "ssh_rate":
-        return f"SSH, порт {ports}: не больше {group['rate']} новых подключений в минуту с одного адреса"
+        return f"SSH, порт {ports}: {rate_phrase(group['rate'])} с одного адреса"
     if kind == "non_ru":
         return f"Порт {ports}: адреса не из России блокируются"
     return None
@@ -3384,6 +3456,25 @@ def rollback_rules(token, locked=False):
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def clear_stale_rollbacks():
+    """Откатывает незавершённые прошлые применения. False — что-то осталось, начинать новое нельзя."""
+    names = [item for item in DIRECTORY.glob(".rollback-*")
+             if item.is_dir() and re.fullmatch(r"[0-9a-f]{32}", item.name[len(".rollback-"):])]
+    # Сначала самое новое: самое старое хранит состояние до всех незавершённых применений и откатывается последним.
+    for item in sorted(names, key=lambda path: path.stat().st_mtime, reverse=True):
+        token = item.name[len(".rollback-"):]
+        print("Найдено незавершённое прошлое применение, возвращаю прежние правила.")
+        try:
+            rollback_rules(token, locked=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            print(f"Не удалось откатить прошлое применение: {error}")
+            return False
+        if item.exists():
+            print("Каталог прошлого применения остался на месте.")
+            return False
+    return True
 
 
 def confirm_timeout():
@@ -4588,6 +4679,10 @@ def apply_rules():
         os.close(lock_fd)
         print("Применение уже идёт в другом окне.")
         return
+    if not clear_stale_rollbacks():
+        os.close(lock_fd)
+        print("Новое применение не начато: сначала нужно разобрать прошлое. Повтори позже или смотри «Журнал ошибок».")
+        return
     timeout = confirm_timeout()
     token = uuid.uuid4().hex
     state = DIRECTORY / (".rollback-" + token)
@@ -4723,11 +4818,13 @@ def configure_api():
         print("Для ограничения доступа укажи хотя бы один адрес.")
         return
     networks = dict.fromkeys(parse_network(value) for value in values)
-    connection = os.environ.get("SSH_CONNECTION", "").split()
-    if len(connection) == 4 and connection[3] in ports:
-        client = ipaddress.ip_address(connection[0])
-        if not any(client in network for network in networks):
-            raise ValueError("указан текущий SSH-порт. Добавь адрес текущего SSH-подключения.")
+    if set(ports) & {str(port) for port in ssh_ports()}:
+        client = admin_address()
+        if not client:
+            print("Не удалось определить адрес, с которого ты подключён. Порт совпадает с SSH: "
+                  "убедись, что твой адрес есть в списке, иначе потеряешь доступ.")
+        elif not any(ipaddress.ip_address(client) in network for network in networks):
+            raise ValueError(f"указан порт SSH. Добавь адрес текущего подключения ({client}).")
 
     addresses = [network_text(network) for network in networks]
     port_list, address_list = " ".join(ports), " ".join(addresses)
@@ -5306,6 +5403,9 @@ def uninstall():
     restore = write_uninstall_restore(backup, installed_files, keep_guard, enabled_units, timer_active)
     try:
         subprocess.run(["systemctl", "disable", "--now", "fw-watchdog.timer"], check=False, capture_output=True)
+        # Разовые таймеры (цепочка blocklist, откат, повтор) пережили бы удаление и запустили бы уже несуществующие файлы.
+        subprocess.run(["systemctl", "stop", "fw-blocklist-*.timer", "fw-rollback-*.timer", "fw-update-retry.timer"],
+                       check=False, capture_output=True)
         subprocess.run(["systemctl", "disable", "--now", "fw-update.timer", "fw-update.service"], check=True)
         fd = os.open(DIRECTORY, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -7542,7 +7642,8 @@ After=network-online.target nftables.service
 
 [Service]
 Type=oneshot
-ExecStartPre=/bin/sh -ec '/usr/sbin/nft list table inet fw >/dev/null 2>&1 || { [ ! -s /opt/fw/fw.nft ] || /usr/sbin/nft -f /opt/fw/fw.nft; }'
+ExecStartPre=-/bin/sh -ec '/usr/sbin/nft list table inet fw >/dev/null 2>&1 || { [ ! -s /opt/fw/fw.nft ] || /usr/sbin/nft -f /opt/fw/fw.nft; }'
+TimeoutStartSec=30min
 ExecStart=/opt/fw/update-fw.sh
 
 [Install]
@@ -7551,7 +7652,7 @@ FW_SERVICE_FILE
 
 cat > "$stage/nftables-restore.conf" <<'FW_NFT_RESTORE_FILE'
 [Service]
-ExecStartPost=-/bin/sh -c 'for state in /opt/fw/.rollback-*; do [ -d "$$state" ] || continue; echo "WARN: найдено неподтверждённое применение, откатываю" >&2; /usr/local/sbin/fw-menu --rollback "$${state##*/.rollback-}" || exit 1; done; [ ! -s /opt/fw/fw.nft ] || { /usr/sbin/nft -c -f /opt/fw/fw.nft && /usr/sbin/nft -f /opt/fw/fw.nft; }'
+ExecStartPost=-/bin/sh -c 'for state in /opt/fw/.rollback-*; do [ -d "$$state" ] || continue; case "$${state##*/.rollback-}" in *[!0-9a-f]*) continue;; ????????????????????????????????) ;; *) continue;; esac; echo "WARN: найдено неподтверждённое применение, откатываю" >&2; /usr/local/sbin/fw-menu --rollback "$${state##*/.rollback-}" || exit 1; done; [ ! -s /opt/fw/fw.nft ] || { /usr/sbin/nft -c -f /opt/fw/fw.nft && /usr/sbin/nft -f /opt/fw/fw.nft; }'
 ExecReload=-/bin/sh -c '[ ! -s /opt/fw/fw.nft ] || { /usr/sbin/nft -c -f /opt/fw/fw.nft && /usr/sbin/nft -f /opt/fw/fw.nft; }'
 FW_NFT_RESTORE_FILE
 systemd_version=$(systemctl --version | awk 'NR == 1 { print $2 }')
@@ -7579,7 +7680,9 @@ Description=Check inet fw rules are loaded and restore them if removed
 [Service]
 Type=oneshot
 Nice=10
-ExecStart=/opt/fw/update-fw.sh --watchdog
+# Запускает режим сторожа, только если установленный update-fw.sh его знает: после отката скриптов на старую версию
+# неизвестный аргумент превратил бы запуск в полное обновление.
+ExecStart=/bin/sh -c "grep -q -- '--watchdog' /opt/fw/update-fw.sh || exit 0; exec /opt/fw/update-fw.sh --watchdog"
 FW_WATCHDOG_SERVICE_FILE
 
 cat > "$stage/fw-watchdog.timer" <<'FW_WATCHDOG_TIMER_FILE'
@@ -7596,8 +7699,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '3eed4e00020fab74477f265cf282d9c62b92d1df5fa408f9dfe861faaa80aeca' "$stage/update-fw.sh" \
-    '664a458187b5242bb513048940766bc836556ee0c66795e4db9c04e5bb54cd09' "$stage/fw-menu" \
+    '5158213555d48ebcdc64cbe3b1d979bab7c7db2bab0f0a23cac016cd4409c77b' "$stage/update-fw.sh" \
+    'aa8b2c5c98ea87d6debe79725541c9e48a5a43b9452da4d3f0650a07eda03107' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1
@@ -7923,4 +8026,6 @@ else
   echo 'Файлы установлены, но пробный запуск не прошёл: причина выше.' >&2
   echo 'Правила не включены. Исправь причину и запусти: /opt/fw/update-fw.sh --dry' >&2
 fi
+}
+fw_install_main "$@"
 INSTALL_FW

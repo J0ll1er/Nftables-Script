@@ -20,11 +20,11 @@ RULES = "add table inet fw\ndelete table inet fw\ntable inet fw {\n chain input 
 NFT_STUB = r'''#!/bin/bash
 echo "nft $*" >> "$STUB_DIR/nft_calls"
 case "$*" in
-  "-j list chain inet fw input")
+  "list chain inet fw input")
     if [ -e "$STUB_DIR/restored" ] || [ "${STUB_CHAIN:-ok}" = ok ]; then
-      echo '{"nftables":[{"rule":{"family":"inet"}}]}'; exit 0
+      printf 'table inet fw {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tiif "lo" accept\n\t}\n}\n'; exit 0
     elif [ "${STUB_CHAIN}" = empty ]; then
-      echo '{"nftables":[{"chain":{"name":"input"}}]}'; exit 0
+      printf 'table inet fw {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t}\n}\n'; exit 0
     fi
     echo "Error: No such file or directory" >&2; exit 1 ;;
   "list chain ip nat DOCKER")
@@ -106,6 +106,29 @@ class Watchdog(unittest.TestCase):
         self.assertIn("syntax error", result.stderr)
         self.assertRegex((self.fw / "errors.log").read_text(), r"watchdog ERR: правила inet fw пропали, сторож не смог")
         self.assertIn("-p auth.err", self.read("logger_calls"))
+
+    def test_same_failure_is_reported_once_not_every_five_minutes(self):
+        # Находка 15: битый fw.nft писал ошибку в журнал и в syslog при каждом запуске сторожа.
+        first = self.run_watchdog(STUB_CHAIN="missing", STUB_RESTORE_FAIL="1")
+        second = self.run_watchdog(STUB_CHAIN="missing", STUB_RESTORE_FAIL="1")
+        self.assertEqual(first.returncode, 1)
+        self.assertEqual(second.returncode, 1)
+        self.assertEqual((self.fw / "errors.log").read_text().count("сторож не смог"), 1)
+        self.assertEqual(self.read("logger_calls").count("auth.err"), 1)
+        self.assertEqual(second.stderr, "")
+
+    def test_a_different_failure_is_reported_again(self):
+        self.run_watchdog(STUB_CHAIN="missing", STUB_RESTORE_FAIL="1")
+        (self.fw / "fw.nft").write_text(RULES + "\n")
+        self.run_watchdog(STUB_CHAIN="missing", STUB_RESTORE_FAIL="1")
+        self.assertEqual(self.read("logger_calls").count("auth.err"), 2)
+
+    def test_success_forgets_the_old_failure(self):
+        self.run_watchdog(STUB_CHAIN="missing", STUB_RESTORE_FAIL="1")
+        self.run_watchdog(STUB_CHAIN="missing")
+        (self.base / "restored").unlink()
+        self.run_watchdog(STUB_CHAIN="missing", STUB_RESTORE_FAIL="1")
+        self.assertEqual(self.read("logger_calls").count("auth.err"), 2)
 
     def test_silent_when_autoupdate_is_disabled(self):
         result = self.run_watchdog(STUB_CHAIN="missing", STUB_TIMER_ENABLED="1")
@@ -256,7 +279,35 @@ class WatchdogInstaller(unittest.TestCase):
     def test_service_runs_the_watchdog_mode(self):
         unit = self.heredoc("FW_WATCHDOG_SERVICE_FILE")
         self.assertIn("Type=oneshot", unit)
-        self.assertIn("ExecStart=/opt/fw/update-fw.sh --watchdog", unit)
+        self.assertIn("update-fw.sh --watchdog", unit)
+
+    def exec_start(self, fw_dir):
+        import shlex
+        unit = self.heredoc("FW_WATCHDOG_SERVICE_FILE")
+        line = next(l for l in unit.splitlines() if l.startswith("ExecStart="))
+        args = shlex.split(line[len("ExecStart="):])
+        return [part.replace("/opt/fw", str(fw_dir)) for part in args]
+
+    def test_unit_does_not_run_an_old_updater_that_lacks_the_mode(self):
+        # После отката скриптов на старую версию неизвестный аргумент запустил бы полное обновление.
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "ran"
+            old = Path(tmp) / "update-fw.sh"
+            old.write_text(f"#!/bin/sh\necho \"$*\" >> {marker}\n")  # старая версия: слов --watchdog в ней нет
+            old.chmod(0o755)
+            result = subprocess.run(self.exec_start(tmp), capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(marker.exists(), "старый скрипт не должен запускаться")
+
+    def test_unit_runs_an_updater_that_knows_the_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "ran"
+            new = Path(tmp) / "update-fw.sh"
+            new.write_text(f"#!/bin/sh\n# режим --watchdog есть\necho \"$*\" >> {marker}\n")
+            new.chmod(0o755)
+            result = subprocess.run(self.exec_start(tmp), capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(marker.read_text().strip(), "--watchdog")
 
     def test_timer_runs_every_five_minutes_and_after_boot(self):
         unit = self.heredoc("FW_WATCHDOG_TIMER_FILE")
@@ -370,6 +421,16 @@ class WatchdogUninstall(unittest.TestCase):
         self.assertLess(stop, main, "сторож останавливается раньше, чем удаляется таблица")
         self.assertIn("installed_files.extend(path for path in (WATCHDOG_SERVICE_FILE, WATCHDOG_TIMER_FILE)", text)
         self.assertIn('("fw-update.service", "fw-update.timer", "fw-watchdog.timer")', text)
+
+    def test_uninstall_stops_one_off_timers(self):
+        # Находка 13: разовые таймеры (blocklist, откат, повтор) переживали удаление и запускали уже несуществующие файлы.
+        text = (ROOT / "build" / "fw-menu").read_text(encoding="utf-8")
+        main = text.index('["systemctl", "disable", "--now", "fw-update.timer", "fw-update.service"]')
+        start = text.index("def uninstall():")
+        for pattern in ("fw-blocklist-*.timer", "fw-rollback-*.timer", "fw-update-retry.timer"):
+            position = text.find(pattern, start)
+            self.assertNotEqual(position, -1, pattern)
+            self.assertLess(position, main, pattern)
 
 
 if __name__ == "__main__":

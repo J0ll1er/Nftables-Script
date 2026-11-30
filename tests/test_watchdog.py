@@ -27,6 +27,9 @@ case "$*" in
       echo '{"nftables":[{"chain":{"name":"input"}}]}'; exit 0
     fi
     echo "Error: No such file or directory" >&2; exit 1 ;;
+  "list chain ip nat DOCKER")
+    [ "${STUB_DOCKER_CHAIN:-present}" = present ] && exit 0
+    echo "Error: No such file or directory" >&2; exit 1 ;;
   "-f "*)
     if [ "${STUB_RESTORE_FAIL:-0}" = 1 ]; then echo "Error: syntax error" >&2; exit 1; fi
     cp "$2" "$STUB_DIR/nft_snapshot"; touch "$STUB_DIR/restored"; exit 0 ;;
@@ -142,13 +145,19 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.base / "nft_snapshot").exists())
 
-    def test_docker_hint_when_docker_runs(self):
-        result = self.run_watchdog(STUB_CHAIN="missing", STUB_DOCKER="0")
+    def test_docker_hint_when_docker_rules_vanished_too(self):
+        result = self.run_watchdog(STUB_CHAIN="missing", STUB_DOCKER="0", STUB_DOCKER_CHAIN="missing")
         self.assertIn("перезапусти Docker", result.stdout)
         self.assertIn("перезапусти Docker", (self.fw / "errors.log").read_text())
 
+    def test_no_docker_hint_when_docker_rules_are_intact(self):
+        result = self.run_watchdog(STUB_CHAIN="missing", STUB_DOCKER="0", STUB_DOCKER_CHAIN="present")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Docker", result.stdout)
+        self.assertNotIn("Docker", (self.fw / "errors.log").read_text())
+
     def test_no_docker_hint_without_docker(self):
-        result = self.run_watchdog(STUB_CHAIN="missing", STUB_DOCKER="1")
+        result = self.run_watchdog(STUB_CHAIN="missing", STUB_DOCKER="1", STUB_DOCKER_CHAIN="missing")
         self.assertNotIn("Docker", result.stdout)
 
     def test_error_log_is_created_private(self):

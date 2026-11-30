@@ -102,8 +102,9 @@ if [ "${1:-}" = "--watchdog" ]; then
   [ -e "$ERRLOG" ] || ( umask 077; : > "$ERRLOG" ) 2>/dev/null
   if err=$(nft -f "$CACHE" 2>&1) && wd_ok; then
     msg="правила inet fw пропали, сторож вернул их из fw.nft"
-    if systemctl is-active --quiet docker 2>/dev/null; then
-      msg="$msg. Если у контейнеров пропала сеть, перезапусти Docker: его правила могли пропасть вместе с нашими"
+    # Подсказка про Docker только если его цепочка в nat тоже пропала (после nft flush ruleset), а не при любом восстановлении.
+    if systemctl is-active --quiet docker 2>/dev/null && ! nft list chain ip nat DOCKER >/dev/null 2>&1; then
+      msg="$msg. Правила Docker тоже пропали: если у контейнеров нет сети, перезапусти Docker (systemctl restart docker)"
     fi
     echo "$msg"; logline "WARN: $msg"
     logger -t fw-watchdog -p auth.warning "$msg" 2>/dev/null || true
@@ -7595,7 +7596,7 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '20d219fa2d819e4615f4c589445c991b296f197e8aa097b51817a217e95274ec' "$stage/update-fw.sh" \
+    '3eed4e00020fab74477f265cf282d9c62b92d1df5fa408f9dfe861faaa80aeca' "$stage/update-fw.sh" \
     '664a458187b5242bb513048940766bc836556ee0c66795e4db9c04e5bb54cd09' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2

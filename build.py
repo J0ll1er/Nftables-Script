@@ -5046,8 +5046,9 @@ if [ "${1:-}" = "--watchdog" ]; then
   [ -e "$ERRLOG" ] || ( umask 077; : > "$ERRLOG" ) 2>/dev/null
   if err=$(nft -f "$CACHE" 2>&1) && wd_ok; then
     msg="правила inet fw пропали, сторож вернул их из fw.nft"
-    if systemctl is-active --quiet docker 2>/dev/null; then
-      msg="$msg. Если у контейнеров пропала сеть, перезапусти Docker: его правила могли пропасть вместе с нашими"
+    # Подсказка про Docker только если его цепочка в nat тоже пропала (после nft flush ruleset), а не при любом восстановлении.
+    if systemctl is-active --quiet docker 2>/dev/null && ! nft list chain ip nat DOCKER >/dev/null 2>&1; then
+      msg="$msg. Правила Docker тоже пропали: если у контейнеров нет сети, перезапусти Docker (systemctl restart docker)"
     fi
     echo "$msg"; logline "WARN: $msg"
     logger -t fw-watchdog -p auth.warning "$msg" 2>/dev/null || true

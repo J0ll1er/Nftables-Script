@@ -163,6 +163,13 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertFalse((self.base / "nft_snapshot").exists())
 
+    def test_stray_rollback_name_does_not_disable_the_watchdog(self):
+        # Посторонний каталог .rollback-test не должен навсегда отключать сторож: настоящие имена — 32 hex-символа.
+        (self.fw / ".rollback-test").mkdir()
+        result = self.run_watchdog(STUB_CHAIN="missing")
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue((self.base / "nft_snapshot").exists())
+
     def _hold(self, target):
         holder = subprocess.Popen(["flock", "-x", str(target), "sleep", "5"])
         time.sleep(0.5)

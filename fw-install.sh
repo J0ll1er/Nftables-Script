@@ -107,7 +107,11 @@ if [ "${1:-}" = "--watchdog" ]; then
   wd_ok && exit 0
   systemctl is-enabled --quiet fw-update.timer 2>/dev/null || exit 0
   [ -s "$CACHE" ] || exit 0
-  for state in "$DIR"/.rollback-*; do [ ! -d "$state" ] || exit 0; done
+  for state in "$DIR"/.rollback-*; do
+    [ -d "$state" ] || continue
+    [[ "${state##*/.rollback-}" =~ ^[0-9a-f]{32}$ ]] || continue   # посторонний каталог не должен отключать сторож навсегда
+    exit 0
+  done
   exec 9<"$DIR" || exit 0
   flock -n -x 9 || exit 0
   exec 8>"$DIR/.apply.lock" || exit 0
@@ -563,7 +567,11 @@ if [ "$BL_ONLY" = 1 ]; then
     echo "Идёт применение правил, список обновится позже"; [ "$BL_CACHE_ONLY" = 1 ] || schedule_blocklist; exit 0
   fi
   systemctl is-enabled --quiet fw-update.timer 2>/dev/null || exit 0   # автообновление выключено вручную
-  for state in "$DIR"/.rollback-*; do [ ! -d "$state" ] || { echo "Идёт применение правил, список обновится позже"; exit 0; }; done
+  for state in "$DIR"/.rollback-*; do
+    [ -d "$state" ] || continue
+    [[ "${state##*/.rollback-}" =~ ^[0-9a-f]{32}$ ]] || continue
+    echo "Идёт применение правил, список обновится позже"; exit 0
+  done
   if ! nft list set inet fw bl4 >/dev/null 2>&1 || ! nft list set inet fw bl6 >/dev/null 2>&1; then
     echo "Правила blocklist.de ещё не загружены, список обновится при полном обновлении"; exit 0
   fi
@@ -7695,9 +7703,11 @@ After=local-fs.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# У oneshot по умолчанию таймаута нет: при зависании загрузка сети ждала бы вечно. Через 3 минуты служба снимается, система грузится дальше.
+TimeoutStartSec=180
 # Пропускает загрузку, если автообновление выключено вручную, нет снимка, идёт незавершённое применение
 # или правила уже загружены. Битый снимок не загружается и загрузку системы не ломает.
-ExecStart=-/bin/sh -c 'systemctl is-enabled --quiet fw-update.timer || exit 0; [ -s /opt/fw/fw.nft ] || exit 0; for s in /opt/fw/.rollback-*; do [ ! -d "$$s" ] || exit 0; done; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; /usr/sbin/nft -c -f /opt/fw/fw.nft && /usr/sbin/nft -f /opt/fw/fw.nft && { grep -q -- --blocklist-cache /opt/fw/update-fw.sh 2>/dev/null && /opt/fw/update-fw.sh --blocklist-cache; true; }'
+ExecStart=-/bin/sh -c 'systemctl is-enabled --quiet fw-update.timer || exit 0; [ -s /opt/fw/fw.nft ] || exit 0; for s in /opt/fw/.rollback-*; do [ -d "$$s" ] || continue; case "$${s##*/.rollback-}" in *[!0-9a-f]*) continue;; ????????????????????????????????) echo "fw-early: идёт неподтверждённое применение правил, загрузку берёт на себя обновление" >&2; exit 0;; esac; done; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; /usr/sbin/nft -c -f /opt/fw/fw.nft && /usr/sbin/nft -f /opt/fw/fw.nft && { grep -q -- --blocklist-cache /opt/fw/update-fw.sh 2>/dev/null && /opt/fw/update-fw.sh --blocklist-cache; true; } || echo "fw-early: правила не загружены (fw.nft не прошёл проверку или не применился), их загрузит обновление" >&2'
 
 [Install]
 WantedBy=multi-user.target
@@ -7729,7 +7739,7 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '4266207c7a0b8d213397713d55074e07aef29b9c96771759b63b5e3f9ff6fde3' "$stage/update-fw.sh" \
+    '6f2d03fb6851eeeeb1f43b094b481b71bf62dec3837a8cbfc96b2b3bb60fbbab' "$stage/update-fw.sh" \
     '62a23f184d98374be21d9a6831c5148601ccef6d16774da038958dd8cf9fc689' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2

@@ -140,6 +140,13 @@ class EarlyUnit(unittest.TestCase):
                      "Type=oneshot", "RemainAfterExit=yes", "WantedBy=multi-user.target"):
             self.assertIn(line, unit)
 
+    def test_hung_start_cannot_block_the_network_forever(self):
+        # У oneshot по умолчанию таймаута нет: зависший nft держал бы network-pre.target вечно, на сервер не зайти.
+        import re
+        match = re.search(r"^TimeoutStartSec=(\d+)$", self.unit(), re.M)
+        self.assertIsNotNone(match, "у fw-early нет TimeoutStartSec")
+        self.assertTrue(60 <= int(match.group(1)) <= 300, match.group(1))
+
     def run_command(self, enabled=True, snapshot=True, rollback=False, loaded=False, bad=False):
         import shlex
         import subprocess
@@ -155,7 +162,7 @@ class EarlyUnit(unittest.TestCase):
             if snapshot:
                 (fw / "fw.nft").write_text("rules\n")
             if rollback:
-                (fw / (".rollback-" + "a" * 32)).mkdir()
+                (fw / (".rollback-" + ("a" * 32 if rollback is True else rollback))).mkdir()
             updater = fw / "update-fw.sh"
             updater.write_text('#!/bin/sh\necho "$*" >> %s/updater_calls\n' % base)
             updater.chmod(0o755)
@@ -172,6 +179,7 @@ class EarlyUnit(unittest.TestCase):
             result = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True,
                                     env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}"}, timeout=30)
             calls = (base / "calls").read_text().splitlines() if (base / "calls").exists() else []
+            self.last_stderr = result.stderr
             return result.returncode, calls
 
     def test_loads_the_confirmed_snapshot(self):
@@ -192,6 +200,19 @@ class EarlyUnit(unittest.TestCase):
     def test_bad_snapshot_is_not_loaded_and_does_not_fail_the_boot(self):
         code, calls = self.run_command(bad=True)
         self.assertFalse(any(c.startswith("-f ") for c in calls), calls)
+
+    def test_stray_rollback_name_does_not_block_the_early_load(self):
+        code, calls = self.run_command(rollback="test")
+        self.assertTrue(any(c.startswith("-f ") for c in calls), calls)
+
+    def test_unfinished_apply_is_said_in_the_journal(self):
+        self.run_command(rollback=True)
+        self.assertIn("fw-early", self.last_stderr)
+
+    def test_bad_snapshot_is_said_in_the_journal_and_exits_cleanly(self):
+        code, calls = self.run_command(bad=True)
+        self.assertEqual(code, 0)
+        self.assertIn("fw-early", self.last_stderr)
 
     def test_nothing_happens_when_manually_disabled(self):
         self.assertEqual(self.run_command(enabled=False)[1], [])

@@ -2754,6 +2754,13 @@ def fetch_whois(address):
     return result.stdout if result.returncode == 0 and len(result.stdout) <= MAX_OWNER_BYTES else ""
 
 
+def junk_name(value):
+    """Строка в поле названия, которая названием не является: ключ или токен вместо имени."""
+    value = value.strip()
+    return value.startswith("-----") or bool(re.fullmatch(r"[0-9A-Fa-f]{16,}", value)) \
+        or bool(re.fullmatch(r"[A-Za-z0-9+/=]{32,}", value))  # без «-» и «_»: длинные имена сетей через дефис настоящие
+
+
 def parse_whois_owner(text):
     """(название, страна) из первой записи; у регистраторов поля называются по-разному."""
     try:
@@ -2765,6 +2772,9 @@ def parse_whois_owner(text):
     # В descr у RIPE часто стоит адрес улицы («11 Hanbury St»): такое не берём, остаётся netname.
     if fields.get("descr", " ")[:1].isdigit():
         fields.pop("descr")
+    # Часть регистраторов кладёт в название мусор («-----BEGIN TOKEN-----0583…»): такое тоже не берём.
+    for key in [key for key, value in fields.items() if key in ("descr", "orgname", "owner", "netname") and junk_name(value)]:
+        fields.pop(key)
     name = next((fields[key] for key in ("descr", "orgname", "owner", "netname") if fields.get(key)), "")
     return name, fields.get("country", "")
 
@@ -2821,7 +2831,8 @@ def lookup_owner(address):
     now = int(datetime.datetime.now().timestamp())
     entry = cache.get(address)
     if isinstance(entry, list) and len(entry) == 2 and isinstance(entry[1], int) \
-            and now - entry[1] < OWNER_CACHE_DAYS * 86400 and isinstance(entry[0], str):
+            and now - entry[1] < OWNER_CACHE_DAYS * 86400 and isinstance(entry[0], str) \
+            and not junk_name(entry[0].split(",", 1)[0]):  # запись с мусором вместо имени (до 1.11.1) спрашиваем заново
         return tidy_owner(clean_text(entry[0]))
     answer = fetch_ripe(address) or fetch_ripe(address)  # при сбое сети или лимите RIPEstat пробуем ещё раз
     owner = parse_ripe_owner(answer)
@@ -5267,6 +5278,88 @@ menu = replace_once(menu, '''    timeout = confirm_timeout()
     timeout = confirm_timeout()
     token = uuid.uuid4().hex
 ''', "меню: apply_rules разбирает старые откаты")
+
+# 1.11.1: срок записи с миллисекундами («4m31s123ms» печатает старый nft) не должен выпадать из разбора.
+menu = replace_once(menu, '''    parts = re.findall(r"(\\d+)([dhms])", text)
+    if not parts or "".join(number + unit for number, unit in parts) != text:
+        return None
+    return sum(int(number) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[unit] for number, unit in parts)
+''', '''    parts = re.findall(r"(\\d+)(ms|[dhms])", text)  # «ms» проверяем раньше «m»: «123ms» не должно развалиться на части
+    if not parts or "".join(number + unit for number, unit in parts) != text:
+        return None
+    # доли секунды отбрасываем: возрасты и остатки в меню считаются целыми секундами
+    return sum(int(number) * {"d": 86400, "h": 3600, "m": 60, "s": 1, "ms": 0}[unit] for number, unit in parts)
+''', "1.11.1: parse_duration понимает миллисекунды")
+menu = replace_once(menu, '"""«6d23h59m1s», «259197s» или «1d» в секунды; непонятное значение даёт None."""',
+                    '"""«6d23h59m1s», «259197s», «1d» или «4m31s123ms» (так пишет старый nft) в секунды; непонятное значение даёт None."""',
+                    "1.11.1: parse_duration докстрока")
+
+# 1.11.1: подпись про SSH в «Чего здесь нет» говорила, что файрвол SSH не фильтрует, хотя blocklist.de и лимит его фильтруют.
+menu = replace_once(menu, '''        say("Попытки входа по SSH сюда не попадают: порт SSH файрвол не фильтрует (смотрите журнал sshd). "
+            "Если включить ограничение частоты SSH, адреса, превысившие порог, появятся здесь.")
+''', '''        say("Попытки входа по SSH сюда не попадают: порт SSH файрвол по странам не фильтрует (смотрите журнал sshd). "
+            "Если включить ограничение частоты SSH, адреса, превысившие порог, появятся здесь.")
+        if bl_stats:
+            say("Адреса из списка blocklist.de на SSH отсекаются: их считает блок «Из списка blocklist.de».")
+''', "1.11.1: подпись про SSH")
+
+# 1.11.1: порты, опубликованные из Docker-контейнера, идут мимо хука input. Раньше меню только советовало вписать
+# HOOK=prerouting руками, теперь само предлагает переключить хук при применении правил.
+menu = replace_once(menu, '''def quiet(*command):
+''', '''HOOK_BEGIN, HOOK_END = "# BEGIN FW-MENU HOOK", "# END FW-MENU HOOK"
+
+
+def save_hook(hook):
+    """HOOK в управляемом блоке local.conf: он читается после fw.conf и перекрывает его."""
+    managed_block = re.compile(r"(?ms)^" + re.escape(HOOK_BEGIN) + r"\\n.*?^" + re.escape(HOOK_END) + r"(?:\\n|$)")
+    with (DIRECTORY / ".api.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = LOCAL_CONFIG.read_text(encoding="utf-8") if LOCAL_CONFIG.exists() else ""
+        current, count = managed_block.subn("", current)
+        if count > 1 or HOOK_BEGIN in current or HOOK_END in current:
+            raise ValueError("проверь границы блока FW-MENU HOOK в local.conf")
+        prefix = current.rstrip("\\n") + "\\n\\n" if current.rstrip("\\n") else ""
+        write_text_atomic(LOCAL_CONFIG, f"{prefix}{HOOK_BEGIN}\\nHOOK={hook}\\n{HOOK_END}\\n")
+
+
+def ask_prerouting_hook():
+    """Есть порты из Docker-контейнера, а хук input: они идут мимо него. True — пользователь согласился на prerouting."""
+    try:
+        result = collect_profile()
+        _, _, hook = configured_ports()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return False
+    if not result["published"] or hook == "prerouting":
+        return False
+    ports = ", ".join(map(str, result["published"]))
+    print()
+    paint(33, f"Порты {ports} опубликованы из Docker-контейнера: правила на хуке input на них не действуют.")
+    print("Нужен хук prerouting: он ловит и трафик контейнеров. Строка HOOK=prerouting запишется в /opt/fw/local.conf.")
+    print("Если подтверждение применения не придёт, настройка вернётся вместе с прежними правилами.")
+    return input("Переключить фильтр на prerouting? Введи «да», Enter — оставить input: ").strip().casefold() == "да"
+
+
+def quiet(*command):
+''', "1.11.1: предложение хука prerouting")
+menu = replace_once(menu, 'Добавь строку HOOK=prerouting в /opt/fw/local.conf и примени правила.")',
+                    'Открой «Проверить и применить правила»: меню предложит переключить хук на prerouting само.")',
+                    "1.11.1: совет про prerouting")
+menu = replace_once(menu, '''    warn_reverse_proxy()
+    ask_wide_networks()
+    if input("Применить правила и включить ежедневное обновление? Введи «да»: ").strip().casefold() != "да":
+        return
+''', '''    warn_reverse_proxy()
+    ask_wide_networks()
+    use_prerouting = ask_prerouting_hook()
+    if input("Применить правила и включить ежедневное обновление? Введи «да»: ").strip().casefold() != "да":
+        return
+''', "1.11.1: apply_rules спрашивает про хук")
+menu = replace_once(menu, '''        save_settings(state / "settings")
+        if quiet("nft", "list", "table", "inet", "fw"):''', '''        save_settings(state / "settings")
+        if use_prerouting:
+            save_hook("prerouting")  # после снимка настроек: откат вернёт прежний local.conf
+            print("Хук фильтра переключён на prerouting.")
+        if quiet("nft", "list", "table", "inet", "fw"):''', "1.11.1: запись хука после снимка настроек")
 
 new_text = text
 

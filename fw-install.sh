@@ -5,7 +5,7 @@ fw_install_main() {
 # Без диалога: FW_GEO_PORTS="443 8443" FW_PANEL_IP="203.0.113.10" FW_DEFAULT_ASN=да|нет FW_BLOCKLIST_SSH=да|нет
 set -euo pipefail
 umask 022
-FW_VERSION='1.11.0'
+FW_VERSION='1.11.1'
 
 if [ "$(id -u)" -ne 0 ]; then
   echo 'Запусти блок от root.' >&2
@@ -2079,7 +2079,7 @@ def profile_findings(result, geo_ports, api_ports, hook="input"):
     if result["published"] and hook != "prerouting":
         ports = ", ".join(map(str, result["published"]))
         findings.append(f"Порты {ports} опубликованы из контейнера: правила на хуке input на них не действуют. "
-                        "Добавь строку HOOK=prerouting в /opt/fw/local.conf и примени правила.")
+                        "Открой «Проверить и применить правила»: меню предложит переключить хук на prerouting само.")
     for entry in result["entries"]:
         if entry["role"] == "node" and entry["state"] == "open" and entry["port"] not in api_ports:
             findings.append(f"Порт управления нодой {entry['port']} открыт для всех. "
@@ -2089,6 +2089,39 @@ def profile_findings(result, geo_ports, api_ports, hook="input"):
     if result["profile"] == "панель и нода RemnaWave на одном сервере":
         findings.append("Панель и нода делят сервер: геофильтр на общем порту закроет панель из-за границы.")
     return findings
+
+
+HOOK_BEGIN, HOOK_END = "# BEGIN FW-MENU HOOK", "# END FW-MENU HOOK"
+
+
+def save_hook(hook):
+    """HOOK в управляемом блоке local.conf: он читается после fw.conf и перекрывает его."""
+    managed_block = re.compile(r"(?ms)^" + re.escape(HOOK_BEGIN) + r"\n.*?^" + re.escape(HOOK_END) + r"(?:\n|$)")
+    with (DIRECTORY / ".api.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = LOCAL_CONFIG.read_text(encoding="utf-8") if LOCAL_CONFIG.exists() else ""
+        current, count = managed_block.subn("", current)
+        if count > 1 or HOOK_BEGIN in current or HOOK_END in current:
+            raise ValueError("проверь границы блока FW-MENU HOOK в local.conf")
+        prefix = current.rstrip("\n") + "\n\n" if current.rstrip("\n") else ""
+        write_text_atomic(LOCAL_CONFIG, f"{prefix}{HOOK_BEGIN}\nHOOK={hook}\n{HOOK_END}\n")
+
+
+def ask_prerouting_hook():
+    """Есть порты из Docker-контейнера, а хук input: они идут мимо него. True — пользователь согласился на prerouting."""
+    try:
+        result = collect_profile()
+        _, _, hook = configured_ports()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return False
+    if not result["published"] or hook == "prerouting":
+        return False
+    ports = ", ".join(map(str, result["published"]))
+    print()
+    paint(33, f"Порты {ports} опубликованы из Docker-контейнера: правила на хуке input на них не действуют.")
+    print("Нужен хук prerouting: он ловит и трафик контейнеров. Строка HOOK=prerouting запишется в /opt/fw/local.conf.")
+    print("Если подтверждение применения не придёт, настройка вернётся вместе с прежними правилами.")
+    return input("Переключить фильтр на prerouting? Введи «да», Enter — оставить input: ").strip().casefold() == "да"
 
 
 def quiet(*command):
@@ -2635,11 +2668,12 @@ DAY = 24 * 3600
 
 
 def parse_duration(text):
-    """«6d23h59m1s», «259197s» или «1d» в секунды; непонятное значение даёт None."""
-    parts = re.findall(r"(\d+)([dhms])", text)
+    """«6d23h59m1s», «259197s», «1d» или «4m31s123ms» (так пишет старый nft) в секунды; непонятное значение даёт None."""
+    parts = re.findall(r"(\d+)(ms|[dhms])", text)  # «ms» проверяем раньше «m»: «123ms» не должно развалиться на части
     if not parts or "".join(number + unit for number, unit in parts) != text:
         return None
-    return sum(int(number) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[unit] for number, unit in parts)
+    # доли секунды отбрасываем: возрасты и остатки в меню считаются целыми секундами
+    return sum(int(number) * {"d": 86400, "h": 3600, "m": 60, "s": 1, "ms": 0}[unit] for number, unit in parts)
 
 
 def format_left(seconds):
@@ -2873,6 +2907,13 @@ def fetch_whois(address):
     return result.stdout if result.returncode == 0 and len(result.stdout) <= MAX_OWNER_BYTES else ""
 
 
+def junk_name(value):
+    """Строка в поле названия, которая названием не является: ключ или токен вместо имени."""
+    value = value.strip()
+    return value.startswith("-----") or bool(re.fullmatch(r"[0-9A-Fa-f]{16,}", value)) \
+        or bool(re.fullmatch(r"[A-Za-z0-9+/=]{32,}", value))  # без «-» и «_»: длинные имена сетей через дефис настоящие
+
+
 def parse_whois_owner(text):
     """(название, страна) из первой записи; у регистраторов поля называются по-разному."""
     try:
@@ -2884,6 +2925,9 @@ def parse_whois_owner(text):
     # В descr у RIPE часто стоит адрес улицы («11 Hanbury St»): такое не берём, остаётся netname.
     if fields.get("descr", " ")[:1].isdigit():
         fields.pop("descr")
+    # Часть регистраторов кладёт в название мусор («-----BEGIN TOKEN-----0583…»): такое тоже не берём.
+    for key in [key for key, value in fields.items() if key in ("descr", "orgname", "owner", "netname") and junk_name(value)]:
+        fields.pop(key)
     name = next((fields[key] for key in ("descr", "orgname", "owner", "netname") if fields.get(key)), "")
     return name, fields.get("country", "")
 
@@ -2940,7 +2984,8 @@ def lookup_owner(address):
     now = int(datetime.datetime.now().timestamp())
     entry = cache.get(address)
     if isinstance(entry, list) and len(entry) == 2 and isinstance(entry[1], int) \
-            and now - entry[1] < OWNER_CACHE_DAYS * 86400 and isinstance(entry[0], str):
+            and now - entry[1] < OWNER_CACHE_DAYS * 86400 and isinstance(entry[0], str) \
+            and not junk_name(entry[0].split(",", 1)[0]):  # запись с мусором вместо имени (до 1.11.1) спрашиваем заново
         return tidy_owner(clean_text(entry[0]))
     answer = fetch_ripe(address) or fetch_ripe(address)  # при сбое сети или лимите RIPEstat пробуем ещё раз
     owner = parse_ripe_owner(answer)
@@ -3177,8 +3222,10 @@ def show_hits():
         say("В блоке «Превысили лимит SSH» только адреса, которые превысили порог новых подключений. "
             "Медленный подбор паролей ниже порога сюда не попадает: смотрите журнал sshd.")
     elif not attempts_shown:
-        say("Попытки входа по SSH сюда не попадают: порт SSH файрвол не фильтрует (смотрите журнал sshd). "
+        say("Попытки входа по SSH сюда не попадают: порт SSH файрвол по странам не фильтрует (смотрите журнал sshd). "
             "Если включить ограничение частоты SSH, адреса, превысившие порог, появятся здесь.")
+        if bl_stats:
+            say("Адреса из списка blocklist.de на SSH отсекаются: их считает блок «Из списка blocklist.de».")
     say("Считаются отдельные пакеты, а не подключения: один сканер может прислать несколько пакетов на один порт.")
 
 
@@ -4684,6 +4731,7 @@ def apply_rules():
         return
     warn_reverse_proxy()
     ask_wide_networks()
+    use_prerouting = ask_prerouting_hook()
     if input("Применить правила и включить ежедневное обновление? Введи «да»: ").strip().casefold() != "да":
         return
     import uuid
@@ -4706,6 +4754,9 @@ def apply_rules():
     confirm_unit = unit + "-confirm"
     try:
         save_settings(state / "settings")
+        if use_prerouting:
+            save_hook("prerouting")  # после снимка настроек: откат вернёт прежний local.conf
+            print("Хук фильтра переключён на prerouting.")
         if quiet("nft", "list", "table", "inet", "fw"):
             old = command_output("nft", "-s", "list", "table", "inet", "fw")
             (state / "active.nft").write_text("add table inet fw\ndelete table inet fw\n" + old,
@@ -5501,7 +5552,7 @@ def show_error_log():
 
 import hashlib
 
-FW_VERSION = "1.11.0"
+FW_VERSION = "1.11.1"
 FW_REPO = "J0ll1er/Nftables-Script"
 HASH_LINE = re.compile(r"^\s*sha256 fw-install\.sh:\s*([0-9a-fA-F]{64})\s*$", re.MULTILINE)
 BACKUP_ROOT = Path("/root/fw-rollbacks")
@@ -7740,7 +7791,7 @@ FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
     '6f2d03fb6851eeeeb1f43b094b481b71bf62dec3837a8cbfc96b2b3bb60fbbab' "$stage/update-fw.sh" \
-    '62a23f184d98374be21d9a6831c5148601ccef6d16774da038958dd8cf9fc689' "$stage/fw-menu" \
+    '394cf25e53b30eb957d0a7e57fe9130fe7734e6465f8712e7b7daeb43db7cf13' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

@@ -5906,6 +5906,10 @@ menu = replace_once(menu, 'лимит может заблокировать те
                     "1.11.1: текст лимита 3")
 
 
+# Новые nft печатают «size 2	# count 2»: хвост-комментарий не должен скрывать, что набор заполнен.
+menu = replace_once(menu, 'match = re.search(r"^\\s*size (\\d+)\\s*$", text, re.M)',
+                    'match = re.search(r"^\\s*size (\\d+)\\s*(?:#.*)?$", text, re.M)', "1.11.1: size с комментарием count")
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):

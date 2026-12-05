@@ -623,6 +623,13 @@ class RemainingFixes(Base):
         self.menu.schedule_ssh_sweep = lambda: None
         self.menu.sweep_ssh_keys()  # не падает
 
+    def test_full_set_is_seen_when_nft_adds_a_count_comment(self):
+        row = "127.0.0.1 . {} counter packets 1 bytes 30 expires 604799s"
+        elements = "\t\telements = { " + ", ".join(row.format(port) for port in (9001, 9002)) + " }\n"
+        for size_line in ("\t\tsize 2\n", "\t\tsize 2\t# count 2\n"):
+            self.assertTrue(self.menu.set_is_full("table inet fwt {\n\tset ss4 {\n" + size_line + elements + "\t}\n}\n"), size_line)
+        self.assertFalse(self.menu.set_is_full("table inet fwt {\n\tset ss4 {\n\t\tsize 3\t# count 2\n" + elements + "\t}\n}\n"))
+
     def test_good_ssh_key_items_are_not_changed(self):
         self.menu.SSH_KEYS_FILE = self.dir / "ssh-keys.json"
         item = {"id": "1", "user": "root", "file": "/root/.fw-key/a.pem", "pub": "ssh-ed25519 AAAA c",

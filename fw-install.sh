@@ -2711,7 +2711,7 @@ HITS_READ_TIMEOUT = 30  # полный набор (65536 записей) на с
 
 def set_is_full(text):
     """Набор статистики заполнен: ядро не добавляет новые записи, пока старые не истекут."""
-    match = re.search(r"^\s*size (\d+)\s*$", text, re.M)
+    match = re.search(r"^\s*size (\d+)\s*(?:#.*)?$", text, re.M)
     return bool(match) and int(match.group(1)) > 0 and len(HIT_RE.findall(text)) >= int(match.group(1))
 
 
@@ -7968,7 +7968,7 @@ FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
     '7a1cd3e5178898b75f1c358fdd4c35f08c9af32eaab9e7715aa4455831791964' "$stage/update-fw.sh" \
-    '90a9dda1161be42fd2b3269221e0f9bc9523b630a7ae9f75f35e43145068ecae' "$stage/fw-menu" \
+    '58c13c7b2337122e6b696e1ca6da9dfd7fc8b532791709c9d6b0671fa2f6c92e' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

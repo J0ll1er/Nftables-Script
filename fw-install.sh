@@ -3502,6 +3502,15 @@ def rollback_rules(token, locked=False):
             fcntl.flock(fd, fcntl.LOCK_EX)
         if not state.is_dir():
             return
+        if (state / ".incomplete").exists():
+            # Применение оборвалось до снимка правил: в nft и в fw.nft ничего не менялось, их не трогаем.
+            settings = state / "settings"
+            changed = restore_settings(settings) if (settings / ".complete").is_file() else []
+            shutil.rmtree(state)
+            print("Применение не дошло до смены правил: правила и снимок не тронуты.")
+            if changed:
+                print("Возвращены настройки: " + ", ".join(changed))
+            return
         settings_source = DIRECTORY / "confirmed"
         if not settings_source.is_dir():
             settings_source = DIRECTORY / ".confirmed-old"
@@ -4750,6 +4759,13 @@ def apply_rules():
     token = uuid.uuid4().hex
     state = DIRECTORY / (".rollback-" + token)
     state.mkdir(mode=0o700)
+    try:
+        (state / ".incomplete").write_text("1\n")
+    except OSError as error:
+        shutil.rmtree(state, ignore_errors=True)
+        os.close(lock_fd)
+        print(f"Применение не начато: не удалось подготовить откат ({error}). Правила не менялись.")
+        return
     unit = "fw-rollback-" + token
     confirm_unit = unit + "-confirm"
     try:
@@ -4767,6 +4783,7 @@ def apply_rules():
         count_snapshot = DIRECTORY / "geo.count"
         if count_snapshot.exists():
             shutil.copy2(count_snapshot, state / "geo.count")
+        (state / ".incomplete").unlink()  # снимки сняты: дальше откат возвращает всё как раньше
         subprocess.run(["systemd-run", "--quiet", "--collect", "--unit=" + unit,
                         "--on-active=15min", str(MENU_FILE), "--rollback", token],
                        check=True)
@@ -4813,12 +4830,12 @@ def apply_rules():
             reconcile_reinstall_guard()
         else:
             paint(31, "ИТОГ: ОШИБКА — правила подтверждены, но включить таймер не удалось")
-    except (OSError, RuntimeError, subprocess.CalledProcessError, KeyboardInterrupt) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as error:
         print(f"Ошибка применения: {error}. Восстанавливаю прежние правила.")
         rollback_rules(token, locked=True)
         run("systemctl", "stop", unit + ".timer")
         run("systemctl", "stop", confirm_unit + ".timer")
-        paint(31, "ИТОГ: ОШИБКА — применение не удалось, возвращены прежние правила")
+        paint(31, "ИТОГ: ОШИБКА — применение не удалось, прежние правила действуют")
     finally:
         os.close(lock_fd)
 
@@ -7791,7 +7808,7 @@ FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
     '6f2d03fb6851eeeeb1f43b094b481b71bf62dec3837a8cbfc96b2b3bb60fbbab' "$stage/update-fw.sh" \
-    '394cf25e53b30eb957d0a7e57fe9130fe7734e6465f8712e7b7daeb43db7cf13' "$stage/fw-menu" \
+    '67272efa5f82d9e4e33bfa753502d22357914432b95a58fea20025423fe1dd04' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

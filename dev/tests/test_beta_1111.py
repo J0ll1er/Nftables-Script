@@ -252,5 +252,133 @@ class PreroutingHook(Base):
         self.assertIn("предложит переключить хук", text)
 
 
+class InterruptedApply(Base):
+    """Сбой до снимка правил не должен стирать живые правила (находки аудита 1 и 2)."""
+    TOKEN = "a" * 32
+
+    def setUp(self):
+        super().setUp()
+        (self.dir / "fw.nft").write_text("table inet fw { }\n")
+        (self.dir / "geo.count").write_text("1\n")
+        (self.dir / "fw.conf").write_text('GEO_PORTS="443"\nHOOK="input"\n')
+        self.calls = []
+        self.menu.quiet = lambda *command: True  # таблица inet fw существует
+        self.menu.command_output = lambda *command: "table inet fw { }\n"
+        self.menu.ssh_client = lambda: None
+        self.menu.warn_reverse_proxy = lambda: None
+        self.menu.ask_wide_networks = lambda: False
+        self.menu.clear_stale_rollbacks = lambda: True
+        self.menu.confirm_timeout = lambda: 5
+        self.menu.ask_prerouting_hook = lambda: True
+
+    def fake_run(self, update_code=0):
+        def run(command, *args, **kwargs):
+            self.calls.append(list(command))
+            code = update_code if str(command[0]).endswith("update-fw.sh") else 0
+            return mock.Mock(returncode=code, stdout="")
+        return run
+
+    def apply(self, update_code=0):
+        out = io.StringIO()
+        with mock.patch("builtins.input", return_value="да"), mock.patch("subprocess.run", self.fake_run(update_code)), \
+                contextlib.redirect_stdout(out):
+            self.menu.apply_rules()
+        return out.getvalue()
+
+    def nft_calls(self):
+        return [call for call in self.calls if call[:1] == ["nft"]]
+
+    def assert_rules_untouched(self):
+        self.assertTrue((self.dir / "fw.nft").exists())
+        self.assertTrue((self.dir / "geo.count").exists())
+        self.assertNotIn(["nft", "delete", "table", "inet", "fw"], self.calls)
+        self.assertEqual(list(self.dir.glob(".rollback-*")), [])
+
+    def test_save_hook_value_error_goes_through_a_safe_rollback(self):
+        (self.dir / "local.conf").write_text("# BEGIN FW-MENU HOOK\nHOOK=input\n", encoding="utf-8")  # нет END
+        text = self.apply()
+        self.assertIn("проверь границы блока", text)
+        self.assert_rules_untouched()
+
+    def test_non_utf8_local_conf_does_not_leave_a_rollback_directory(self):
+        (self.dir / "local.conf").write_bytes(b"API_PORTS='22'\n\xff\xfe\n")
+        self.apply()
+        self.assert_rules_untouched()
+
+    def test_settings_changed_before_the_failure_come_back(self):
+        original = "# BEGIN FW-MENU API\nAPI_PORTS='2222'\nAPI_ALLOW='203.0.113.5'\n# END FW-MENU API\n"
+        (self.dir / "local.conf").write_text(original, encoding="utf-8")
+        real = self.menu.save_hook
+
+        def broken(hook):
+            real(hook)  # хук записался, дальше сбой
+            raise OSError("диск отказал")
+        self.menu.save_hook = broken
+        self.apply()
+        self.assertEqual((self.dir / "local.conf").read_text(encoding="utf-8"), original)
+        self.assert_rules_untouched()
+
+    def test_out_of_space_while_saving_settings_keeps_the_rules(self):
+        def full(destination):
+            raise OSError(28, "No space left on device")
+        self.menu.save_settings = full
+        text = self.apply()
+        self.assertIn("No space left", text)
+        self.assert_rules_untouched()
+
+    def test_marker_write_failure_stops_before_anything_starts(self):
+        real = Path.write_text
+
+        def write_text(path, *args, **kwargs):
+            if path.name == ".incomplete":
+                raise OSError(28, "No space left on device")
+            return real(path, *args, **kwargs)
+        with mock.patch.object(Path, "write_text", write_text):
+            text = self.apply()
+        self.assertIn("Применение не начато", text)
+        self.assertEqual(self.nft_calls(), [])
+        self.assert_rules_untouched()
+
+    def test_rollback_of_an_incomplete_state_does_not_touch_nft_or_snapshots(self):
+        state = self.dir / (".rollback-" + self.TOKEN)
+        state.mkdir()
+        (state / ".incomplete").write_text("1\n")
+        with mock.patch("subprocess.run", self.fake_run()), contextlib.redirect_stdout(io.StringIO()):
+            self.menu.rollback_rules(self.TOKEN, locked=True)
+        self.assertEqual(self.nft_calls(), [])
+        self.assert_rules_untouched()
+
+    def test_old_format_state_without_marker_is_still_rolled_back_as_before(self):
+        state = self.dir / (".rollback-" + self.TOKEN)
+        state.mkdir()
+        (state / "settings").mkdir()
+        with mock.patch("subprocess.run", self.fake_run()), contextlib.redirect_stdout(io.StringIO()):
+            self.menu.rollback_rules(self.TOKEN, locked=True)
+        self.assertIn(["nft", "delete", "table", "inet", "fw"], self.calls)
+        self.assertFalse((self.dir / "fw.nft").exists())
+
+    def test_failure_after_the_snapshot_restores_the_old_table(self):
+        text = self.apply(update_code=1)
+        self.assertIn("обновление завершилось с ошибкой", text)
+        restore = [call for call in self.nft_calls() if call[:2] == ["nft", "-f"]]
+        self.assertEqual(len(restore), 1, self.calls)
+        self.assertEqual(list(self.dir.glob(".rollback-*")), [])
+        self.assertTrue((self.dir / "fw.nft").exists())
+
+    def test_marker_is_gone_once_the_snapshot_is_taken(self):
+        seen = []
+        real = self.menu.subprocess.run
+
+        def run(command, *args, **kwargs):
+            if "systemd-run" in command[0]:
+                seen.extend(path.name for path in self.dir.glob(".rollback-*/.incomplete"))
+            return self.fake_run(1)(command, *args, **kwargs)
+        out = io.StringIO()
+        with mock.patch("builtins.input", return_value="да"), mock.patch("subprocess.run", run), \
+                contextlib.redirect_stdout(out):
+            self.menu.apply_rules()
+        self.assertEqual(seen, [])
+
+
 if __name__ == "__main__":
     unittest.main()

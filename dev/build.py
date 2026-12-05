@@ -5361,6 +5361,51 @@ menu = replace_once(menu, '''        save_settings(state / "settings")
             print("Хук фильтра переключён на prerouting.")
         if quiet("nft", "list", "table", "inet", "fw"):''', "1.11.1: запись хука после снимка настроек")
 
+# 1.11.1 (по независимому аудиту): сбой до снятия снимка правил не должен стирать живые правила.
+# Пока в каталоге отката лежит «.incomplete», правила ещё не менялись, и откат ни nft, ни fw.nft не трогает.
+menu = replace_once(menu, '''    state.mkdir(mode=0o700)
+    unit = "fw-rollback-" + token
+''', '''    state.mkdir(mode=0o700)
+    try:
+        (state / ".incomplete").write_text("1\\n")
+    except OSError as error:
+        shutil.rmtree(state, ignore_errors=True)
+        os.close(lock_fd)
+        print(f"Применение не начато: не удалось подготовить откат ({error}). Правила не менялись.")
+        return
+    unit = "fw-rollback-" + token
+''', "1.11.1: маркер неполного снимка")
+menu = replace_once(menu, '''        if count_snapshot.exists():
+            shutil.copy2(count_snapshot, state / "geo.count")
+        subprocess.run(["systemd-run", "--quiet", "--collect", "--unit=" + unit,
+''', '''        if count_snapshot.exists():
+            shutil.copy2(count_snapshot, state / "geo.count")
+        (state / ".incomplete").unlink()  # снимки сняты: дальше откат возвращает всё как раньше
+        subprocess.run(["systemd-run", "--quiet", "--collect", "--unit=" + unit,
+''', "1.11.1: снимок снят, маркер убран")
+menu = replace_once(menu, '''    except (OSError, RuntimeError, subprocess.CalledProcessError, KeyboardInterrupt) as error:
+        print(f"Ошибка применения: {error}. Восстанавливаю прежние правила.")''',
+                    '''    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as error:
+        print(f"Ошибка применения: {error}. Восстанавливаю прежние правила.")''', "1.11.1: ValueError в откате применения")
+menu = replace_once(menu, '''paint(31, "ИТОГ: ОШИБКА — применение не удалось, возвращены прежние правила")''',
+                    '''paint(31, "ИТОГ: ОШИБКА — применение не удалось, прежние правила действуют")''', "1.11.1: итог при ошибке применения")
+menu = replace_once(menu, '''        if not state.is_dir():
+            return
+        settings_source = DIRECTORY / "confirmed"
+''', '''        if not state.is_dir():
+            return
+        if (state / ".incomplete").exists():
+            # Применение оборвалось до снимка правил: в nft и в fw.nft ничего не менялось, их не трогаем.
+            settings = state / "settings"
+            changed = restore_settings(settings) if (settings / ".complete").is_file() else []
+            shutil.rmtree(state)
+            print("Применение не дошло до смены правил: правила и снимок не тронуты.")
+            if changed:
+                print("Возвращены настройки: " + ", ".join(changed))
+            return
+        settings_source = DIRECTORY / "confirmed"
+''', "1.11.1: откат неполного применения")
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):

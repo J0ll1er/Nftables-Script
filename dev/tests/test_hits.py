@@ -923,7 +923,7 @@ class FullSet(unittest.TestCase):
         LOADER.exec_module(menu)
         listing = result.stdout.split("table inet fwt {\n\tchain")[0]
         self.assertEqual(len(menu.parse_hits(listing)), 2)  # третья и дальше пары не записались
-        self.assertTrue(menu.set_is_full(listing))
+        self.assertTrue(menu.set_is_full(listing), listing)  # при сбое видно, что напечатал nft
         self.assertIn("packets 5", result.stdout)  # а drop посчитал все пять пакетов
 
 

@@ -2278,7 +2278,13 @@ def rule_rate(expressions):
         return None
 
     for expression in expressions:
-        limit = find_limit((expression.get("meter") or {}).get("stmt")) if isinstance(expression, dict) else None
+        limit = None
+        if isinstance(expression, dict):
+            update = expression.get("set")
+            if isinstance(expression.get("meter"), dict):
+                limit = find_limit(expression["meter"].get("stmt"))
+            elif isinstance(update, dict) and update.get("op") == "update":
+                limit = find_limit(update)  # новая форма: лимит лежит внутри оператора update
         if limit is None:
             continue
         rate, per = limit.get("rate"), limit.get("per", "minute")
@@ -2909,7 +2915,7 @@ def fetch_whois(address):
 
 def junk_name(value):
     """Строка в поле названия, которая названием не является: ключ или токен вместо имени."""
-    value = value.strip()
+    value = value.strip().rstrip("…")
     return value.startswith("-----") or bool(re.fullmatch(r"[0-9A-Fa-f]{16,}", value)) \
         or bool(re.fullmatch(r"[A-Za-z0-9+/=]{32,}", value))  # без «-» и «_»: длинные имена сетей через дефис настоящие
 
@@ -2958,8 +2964,10 @@ def parse_rdap_owner(text):
             card = entity.get("vcardArray") or []
             for field in (card[1] if len(card) > 1 else []):
                 if field and field[0] == "fn" and isinstance(field[3], str):
-                    name = name or clean_text(field[3]).strip()
-        name = name or clean_text(str(data.get("name") or "")).strip()
+                    candidate = clean_text(field[3]).strip()
+                    name = name or ("" if junk_name(candidate) else candidate)
+        fallback = clean_text(str(data.get("name") or "")).strip()
+        name = name or ("" if junk_name(fallback) else fallback)
         return name, clean_text(str(data.get("country") or "")).strip()
     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
         return "", ""
@@ -2993,11 +3001,11 @@ def lookup_owner(address):
     if not owner and answer:
         # сеть не анонсируется (нет номера AS) или RIPEstat не знает адрес: берём название блока у регистратора
         name, country = parse_whois_owner(fetch_whois(address))
-        owner = ", ".join(part for part in (name[:OWNER_TEXT_WIDTH], country) if part)
+        owner = ", ".join(part for part in (name[:OWNER_TEXT_WIDTH], country) if part) if name else ""
     if not owner:
         # RIPEstat не помог (молчит или не знает адрес): RDAP — независимый источник со всех регистраторов
         name, country = parse_rdap_owner(fetch_rdap(address))
-        owner = ", ".join(part for part in (name[:OWNER_TEXT_WIDTH], country) if part)
+        owner = ", ".join(part for part in (name[:OWNER_TEXT_WIDTH], country) if part) if name else ""
     if from_ripe:
         # название из записи блока (регистратор) точнее владельца AS: берём его, если оно есть
         name, country = parse_whois_owner(fetch_whois(address))
@@ -3064,6 +3072,15 @@ def resolve_owners(addresses, kind, sources):
         return {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=OWNER_WORKERS) as pool:
         return dict(zip(addresses, pool.map(one, addresses)))
+
+
+def ssh_port_under_geofilter():
+    """Порт SSH стоит среди портов геофильтра (установщик это допускает с предупреждением)."""
+    try:
+        geo_ports, _, _ = configured_ports()
+        return bool(set(ssh_ports()) & set(geo_ports))
+    except (OSError, ValueError):
+        return False
 
 
 def show_hits():
@@ -3215,15 +3232,25 @@ def show_hits():
         if password_note:
             say("Вход по паролю на этом сервере отключён, поэтому список защищает дополнительно: подбор паролей здесь всё равно не сработает.")
     attempts_shown = show_ssh_attempts(say)
+    ssh_geo = ssh_port_under_geofilter()
     print("\nЧего здесь нет")
     if attempts_shown:
-        say("Попытки входа по SSH взяты из журнала sshd (блок «Перебор на SSH»), а не из файрвола: порт SSH он не фильтрует по странам.")
+        if ssh_geo:
+            say("Попытки входа по SSH взяты из журнала sshd (блок «Перебор на SSH»), а не из файрвола: порт SSH стоит в геофильтре, "
+                "поэтому отклонённые подключения из других стран видны выше, в блоке «Из других стран».")
+        else:
+            say("Попытки входа по SSH взяты из журнала sshd (блок «Перебор на SSH»), а не из файрвола: порт SSH он не фильтрует по странам.")
     if ssh_stats:
         say("В блоке «Превысили лимит SSH» только адреса, которые превысили порог новых подключений. "
             "Медленный подбор паролей ниже порога сюда не попадает: смотрите журнал sshd.")
     elif not attempts_shown:
-        say("Попытки входа по SSH сюда не попадают: порт SSH файрвол по странам не фильтрует (смотрите журнал sshd). "
-            "Если включить ограничение частоты SSH, адреса, превысившие порог, появятся здесь.")
+        if ssh_geo:
+            say("Попытки входа по SSH с российских адресов сюда не попадают (смотрите журнал sshd): порт SSH стоит в геофильтре, "
+                "поэтому отклонённые подключения из других стран видны выше, в блоке «Из других стран». "
+                "Если включить ограничение частоты SSH, адреса, превысившие порог, появятся здесь.")
+        else:
+            say("Попытки входа по SSH сюда не попадают: порт SSH файрвол по странам не фильтрует (смотрите журнал sshd). "
+                "Если включить ограничение частоты SSH, адреса, превысившие порог, появятся здесь.")
         if bl_stats:
             say("Адреса из списка blocklist.de на SSH отсекаются: их считает блок «Из списка blocklist.de».")
     say("Считаются отдельные пакеты, а не подключения: один сканер может прислать несколько пакетов на один порт.")
@@ -4041,49 +4068,99 @@ def generate_ssh_key(path, comment, with_passphrase):
         raise ValueError("ssh-keygen не создал ключ")
 
 
+@contextlib.contextmanager
+def as_user(user):
+    """Работа с файлами от имени пользователя (для root: временно понижаем права)."""
+    import pwd
+    entry = pwd.getpwnam(user)
+    if os.geteuid() != 0 or entry.pw_uid == 0:
+        yield entry
+        return
+    groups, egid = os.getgroups(), os.getegid()
+    os.initgroups(user, entry.pw_gid)
+    os.setegid(entry.pw_gid)
+    os.seteuid(entry.pw_uid)
+    try:
+        yield entry
+    finally:
+        os.seteuid(0)
+        os.setegid(egid)
+        os.setgroups(groups)
+
+
+def under_home(path, entry):
+    home = entry.pw_dir.rstrip("/")
+    return bool(home) and str(path).startswith(home + "/")
+
+
+def user_files(user, path):
+    """Контекст для файла: в домашнем каталоге с правами пользователя, вне него (например, /etc/ssh/authorized_keys) как есть."""
+    import pwd
+    return as_user(user) if under_home(path, pwd.getpwnam(user)) else contextlib.nullcontext()
+
+
 def add_authorized_key(user, public_line):
     import pwd
     path = authorized_keys_path(user)
     entry = pwd.getpwnam(user)
     blob = public_key_blob(public_line)
-    if not path.parent.exists():
-        path.parent.mkdir(mode=0o700, parents=True)
-        os.chown(path.parent, entry.pw_uid, entry.pw_gid)
-    current = path.read_text(encoding="utf-8") if path.exists() else ""
-    if any(public_key_blob(line) == blob for line in current.splitlines()):
-        return path
-    created = not path.exists()
-    with path.open("a", encoding="utf-8") as handle:
-        if current and not current.endswith("\n"):
-            handle.write("\n")
-        handle.write(public_line.strip() + "\n")
-    if created:
-        os.chmod(path, 0o600)
-        os.chown(path, entry.pw_uid, entry.pw_gid)
+    inside = under_home(path, entry)
+    with (as_user(user) if inside else contextlib.nullcontext()):
+        if not path.parent.exists():
+            path.parent.mkdir(mode=0o700, parents=True)
+            if not inside:
+                os.chown(path.parent, entry.pw_uid, entry.pw_gid)
+        current = path.read_text(encoding="utf-8") if path.exists() else ""
+        if any(public_key_blob(line) == blob for line in current.splitlines()):
+            return path
+        created = not path.exists()
+        with path.open("a", encoding="utf-8") as handle:
+            if current and not current.endswith("\n"):
+                handle.write("\n")
+            handle.write(public_line.strip() + "\n")
+        if created:
+            os.chmod(path, 0o600)
+            if not inside:
+                os.chown(path, entry.pw_uid, entry.pw_gid)
     return path
 
 
 def remove_authorized_key(user, public_line):
     try:
         path = authorized_keys_path(user)
-        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        context = user_files(user, path)
     except (OSError, KeyError):
         return
-    blob = public_key_blob(public_line)
-    kept = [line for line in lines if public_key_blob(line) != blob]
-    if len(kept) != len(lines):
-        with path.open("w", encoding="utf-8") as handle:  # на месте: владелец и права файла не меняются
-            handle.write("".join(kept))
+    with context:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        except OSError:
+            return
+        blob = public_key_blob(public_line)
+        kept = [line for line in lines if public_key_blob(line) != blob]
+        if len(kept) != len(lines):
+            with path.open("w", encoding="utf-8") as handle:  # на месте: владелец и права файла не меняются
+                handle.write("".join(kept))
 
 
 def wipe_ssh_private(item):
     path = Path(item.get("file", ""))
-    if path.is_file():
-        if shutil.which("shred"):
-            subprocess.run(["shred", "-u", str(path)], check=False, capture_output=True)
-        path.unlink(missing_ok=True)
-    with contextlib.suppress(OSError):
-        path.parent.rmdir()
+    try:
+        context = user_files(item.get("user", "root"), path)
+    except KeyError:
+        return  # пользователя уже нет, домашний каталог не наш
+    with context:
+        if path.is_symlink():
+            path.unlink(missing_ok=True)  # подложенная ссылка: убираем её саму, а не то, куда она ведёт
+        elif path.is_file():
+            with contextlib.suppress(OSError):  # перед удалением затираем содержимое
+                with path.open("r+b") as handle:
+                    handle.write(os.urandom(path.stat().st_size))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            path.parent.rmdir()
 
 
 def ssh_login_log(since):
@@ -4149,8 +4226,10 @@ def scp_hint(item):
 
 def show_ssh_key(item):
     try:
-        private = Path(item["file"]).read_text(encoding="utf-8").strip()
-    except OSError:
+        path = Path(item["file"])
+        with user_files(item.get("user", "root"), path):
+            private = path.read_text(encoding="utf-8").strip()
+    except (OSError, KeyError):
         print("Приватная часть этого ключа уже удалена с сервера (вход им выполнен или прошли сутки).")
         return
     host, _ = ssh_session_endpoint()
@@ -4195,20 +4274,28 @@ def create_ssh_key():
     with_passphrase = input("Защитить ключ парольной фразой? Введи «да» (Enter — без фразы): ").strip().casefold() == "да"
     now = dt.datetime.now()
     directory = Path(entry.pw_dir) / ".fw-key"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    os.chown(directory, entry.pw_uid, entry.pw_gid)
     stamp = now.strftime("%Y%m%d-%H%M")
-    path, number = directory / f"fw-key-{stamp}.pem", 1
-    while path.exists() or Path(str(path) + ".pub").exists():
-        number += 1
-        path = directory / f"fw-key-{stamp}-{number}.pem"
     comment = "fw-menu " + now.strftime("%Y-%m-%d")
-    generate_ssh_key(path, comment, with_passphrase)
-    public_path = Path(str(path) + ".pub")
-    public_line = public_path.read_text(encoding="utf-8").strip()
-    public_path.unlink(missing_ok=True)
-    os.chmod(path, 0o600)
-    os.chown(path, entry.pw_uid, entry.pw_gid)
+    # Ключ рождается в закрытом каталоге root, а в домашний каталог пишется с правами самого пользователя:
+    # подложенная им ссылка не даст root записать или передать во владение чужой файл.
+    with tempfile.TemporaryDirectory(prefix=".fw-key-", dir=DIRECTORY) as scratch:
+        generated = Path(scratch) / "key"
+        generate_ssh_key(generated, comment, with_passphrase)
+        private_bytes = generated.read_bytes()
+        public_line = Path(str(generated) + ".pub").read_text(encoding="utf-8").strip()
+    with as_user(user):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        number = 1
+        while True:
+            path = directory / (f"fw-key-{stamp}.pem" if number == 1 else f"fw-key-{stamp}-{number}.pem")
+            try:
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                break
+            except FileExistsError:
+                number += 1
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(private_bytes)
+        os.chmod(path, 0o600)
     add_authorized_key(user, public_line)
     item = {"id": stamp if number == 1 else f"{stamp}-{number}", "user": user, "file": str(path), "pub": public_line,
             "fingerprint": ssh_fingerprint(public_line), "comment": comment, "created": time.time(), "state": "pending"}
@@ -7808,7 +7895,7 @@ FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
     '6f2d03fb6851eeeeb1f43b094b481b71bf62dec3837a8cbfc96b2b3bb60fbbab' "$stage/update-fw.sh" \
-    '67272efa5f82d9e4e33bfa753502d22357914432b95a58fea20025423fe1dd04' "$stage/fw-menu" \
+    '54aa10ba826489326b74ae6ea4bbfb53676f82996409497dbeb191bf4ff98441' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

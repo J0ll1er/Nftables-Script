@@ -7,6 +7,7 @@ import io
 import os
 from pathlib import Path
 import pwd
+import shutil
 import subprocess
 import tempfile
 import time
@@ -207,3 +208,140 @@ class SshKey(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(os.geteuid() == 0, "нужен root: проверяется понижение прав до обычного пользователя")
+class SshKeySymlinks(unittest.TestCase):
+    """Локальный пользователь подкладывает symlink в свой домашний каталог; root не должен идти по нему."""
+    NOBODY = 65534
+
+    def setUp(self):
+        self.menu = importlib.util.module_from_spec(SPEC)
+        LOADER.exec_module(self.menu)
+        self.tmp = Path(tempfile.mkdtemp())
+        os.chmod(self.tmp, 0o755)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        os.chown(self.home, self.NOBODY, self.NOBODY)
+        self.victim = self.tmp / "victim"  # каталог root, чужой для пользователя
+        self.victim.mkdir()
+        self.fw = self.tmp / "fw"
+        self.fw.mkdir(mode=0o700)
+        self.menu.DIRECTORY = self.fw
+        self.menu.SSH_KEYS_FILE = self.fw / "ssh-keys.json"
+        self.authorized = self.home / ".ssh" / "authorized_keys"
+        self.menu.authorized_keys_path = lambda user: self.authorized
+        self.menu.schedule_ssh_sweep = lambda: None
+        self.menu.ssh_login_log = lambda since: ""
+        self.menu.probe_output = lambda *command, **kwargs: "pubkeyauthentication yes\n" if command[:2] == ("sshd", "-T") else ""
+        real = pwd.getpwnam
+
+        def fake(name):
+            if name == "fwtest":
+                return pwd.struct_passwd(("fwtest", "x", self.NOBODY, self.NOBODY, "", str(self.home), "/bin/sh"))
+            return real(name)
+        pwd.getpwnam = fake
+        self.addCleanup(setattr, pwd, "getpwnam", real)
+
+        def fake_generate(path, comment, with_passphrase):
+            path.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nQUJD\n-----END OPENSSH PRIVATE KEY-----\n")
+            Path(str(path) + ".pub").write_text(f"ssh-ed25519 {blob('a')} {comment}\n")
+        self.menu.generate_ssh_key = fake_generate
+        self.identity = (os.geteuid(), os.getegid(), os.getgroups())
+
+    def tearDown(self):
+        self.assertEqual((os.geteuid(), os.getegid(), os.getgroups()), self.identity, "права root не вернулись")
+
+    def link(self, name, target):
+        os.symlink(target, self.home / name)
+        os.lchown(self.home / name, self.NOBODY, self.NOBODY)
+
+    def drive(self, function, *answers):
+        queue = list(answers)
+        self.menu.input = lambda prompt="": queue.pop(0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            function()
+
+    def assert_victim_untouched(self):
+        self.assertEqual(os.stat(self.victim).st_uid, 0)
+        self.assertEqual(sorted(path.name for path in self.victim.iterdir()), self._victim_files)
+
+    _victim_files = []
+
+    def test_authorized_keys_through_a_symlinked_ssh_dir_is_refused(self):
+        self.link(".ssh", self.victim)
+        with self.assertRaises(PermissionError):
+            self.menu.add_authorized_key("fwtest", f"ssh-ed25519 {blob('a')} c")
+        self.assert_victim_untouched()
+
+    def test_create_key_through_a_symlinked_key_dir_is_refused(self):
+        self.link(".fw-key", self.victim)
+        with self.assertRaises(PermissionError):
+            self.drive(self.menu.create_ssh_key, "fwtest", "")
+        self.assert_victim_untouched()
+
+    def test_wipe_does_not_touch_a_file_behind_a_symlinked_dir(self):
+        secret = self.victim / "k.pem"
+        secret.write_text("secret")
+        self.__class__._victim_files = ["k.pem"]
+        self.addCleanup(setattr, self.__class__, "_victim_files", [])
+        self.link(".fw-key", self.victim)
+        item = {"file": str(self.home / ".fw-key" / "k.pem"), "user": "fwtest"}
+        with self.assertRaises(PermissionError):
+            self.menu.wipe_ssh_private(item)
+        self.assertEqual(secret.read_text(), "secret")
+        self.assert_victim_untouched()
+
+    def test_remove_key_does_not_rewrite_a_file_behind_a_symlink(self):
+        target = self.victim / "authorized_keys"
+        target.write_text(f"ssh-ed25519 {blob('a')} чужой\n")
+        self.__class__._victim_files = ["authorized_keys"]
+        self.addCleanup(setattr, self.__class__, "_victim_files", [])
+        self.link(".ssh", self.victim)
+        with self.assertRaises(PermissionError):  # прав на запись у пользователя нет: отказ, а не запись root'ом
+            self.menu.remove_authorized_key("fwtest", f"ssh-ed25519 {blob('a')} c")
+        self.assertIn(blob("a"), target.read_text())
+        self.assert_victim_untouched()
+
+    def test_symlink_in_place_of_the_private_file_is_removed_not_followed(self):
+        directory = self.home / ".fw-key"
+        directory.mkdir()
+        os.chown(directory, self.NOBODY, self.NOBODY)
+        secret = self.victim / "keep"
+        secret.write_text("keep")
+        os.symlink(secret, directory / "k.pem")
+        os.lchown(directory / "k.pem", self.NOBODY, self.NOBODY)
+        self.menu.wipe_ssh_private({"file": str(directory / "k.pem"), "user": "fwtest"})
+        self.assertFalse((directory / "k.pem").is_symlink())
+        self.assertEqual(secret.read_text(), "keep")
+
+    def test_normal_flow_creates_files_owned_by_the_user(self):
+        self.drive(self.menu.create_ssh_key, "fwtest", "")
+        item = self.menu.load_ssh_keys()[0]
+        private = Path(item["file"])
+        self.assertEqual((os.stat(private).st_uid, os.stat(private).st_mode & 0o777), (self.NOBODY, 0o600))
+        self.assertEqual((os.stat(private.parent).st_uid, os.stat(private.parent).st_mode & 0o777), (self.NOBODY, 0o700))
+        self.assertEqual(os.stat(self.authorized).st_uid, self.NOBODY)
+        self.assertEqual(os.stat(self.authorized.parent).st_uid, self.NOBODY)
+        self.assertIn(blob("a"), self.authorized.read_text())
+        self.assertEqual([name for name in os.listdir(self.fw) if name.startswith(".fw-key-")], [],
+                         "временный каталог с ключом не убран")
+
+    def test_normal_wipe_removes_the_key_and_its_directory(self):
+        self.drive(self.menu.create_ssh_key, "fwtest", "")
+        item = self.menu.load_ssh_keys()[0]
+        self.menu.wipe_ssh_private(item)
+        self.assertFalse(Path(item["file"]).exists())
+        self.assertFalse(Path(item["file"]).parent.exists())
+        self.menu.remove_authorized_key("fwtest", item["pub"])
+        self.assertNotIn(blob("a"), self.authorized.read_text())
+
+    def test_authorized_keys_outside_home_keep_the_old_behaviour(self):
+        outside = self.tmp / "etc-ssh"
+        outside.mkdir()
+        target = outside / "fwtest"
+        self.menu.authorized_keys_path = lambda user: target
+        self.menu.add_authorized_key("fwtest", f"ssh-ed25519 {blob('a')} c")
+        self.assertIn(blob("a"), target.read_text())
+        self.assertEqual(os.stat(target).st_uid, self.NOBODY)

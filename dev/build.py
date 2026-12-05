@@ -5406,6 +5406,266 @@ menu = replace_once(menu, '''        if not state.is_dir():
         settings_source = DIRECTORY / "confirmed"
 ''', "1.11.1: откат неполного применения")
 
+# 1.11.1 (по независимому аудиту, находки 3–6).
+
+# №6: мусор вместо имени с обрезкой «…» (старые записи кэша) тоже мусор; на пути RDAP мусор не берём;
+# пустое имя при непустой стране не считается найденным владельцем («CA» вместо имени).
+menu = replace_once(menu, '''    value = value.strip()
+    return value.startswith("-----")''', '''    value = value.strip().rstrip("…")
+    return value.startswith("-----")''', "1.11.1: junk_name с обрезкой")
+menu = replace_once(menu, '''                if field and field[0] == "fn" and isinstance(field[3], str):
+                    name = name or clean_text(field[3]).strip()
+        name = name or clean_text(str(data.get("name") or "")).strip()
+''', '''                if field and field[0] == "fn" and isinstance(field[3], str):
+                    candidate = clean_text(field[3]).strip()
+                    name = name or ("" if junk_name(candidate) else candidate)
+        fallback = clean_text(str(data.get("name") or "")).strip()
+        name = name or ("" if junk_name(fallback) else fallback)
+''', "1.11.1: RDAP без мусора")
+menu = replace_once(menu, '''        name, country = parse_whois_owner(fetch_whois(address))
+        owner = ", ".join(part for part in (name[:OWNER_TEXT_WIDTH], country) if part)
+    if not owner:''', '''        name, country = parse_whois_owner(fetch_whois(address))
+        owner = ", ".join(part for part in (name[:OWNER_TEXT_WIDTH], country) if part) if name else ""
+    if not owner:''', "1.11.1: пустое имя из whois")
+menu = replace_once(menu, '''        name, country = parse_rdap_owner(fetch_rdap(address))
+        owner = ", ".join(part for part in (name[:OWNER_TEXT_WIDTH], country) if part)
+''', '''        name, country = parse_rdap_owner(fetch_rdap(address))
+        owner = ", ".join(part for part in (name[:OWNER_TEXT_WIDTH], country) if part) if name else ""
+''', "1.11.1: пустое имя из RDAP")
+
+# №4: новый nft (1.1.x) печатает meter как «update @набор { … limit rate … }», а не как meter.
+menu = replace_once(menu, '''        limit = find_limit((expression.get("meter") or {}).get("stmt")) if isinstance(expression, dict) else None
+''', '''        limit = None
+        if isinstance(expression, dict):
+            update = expression.get("set")
+            if isinstance(expression.get("meter"), dict):
+                limit = find_limit(expression["meter"].get("stmt"))
+            elif isinstance(update, dict) and update.get("op") == "update":
+                limit = find_limit(update)  # новая форма: лимит лежит внутри оператора update
+''', "1.11.1: форма update вместо meter")
+
+# №5: подпись про SSH не должна утверждать, что порт не фильтруется по странам, если он стоит в геофильтре.
+menu = replace_once(menu, '''def show_hits():
+    color = menu_color()
+''', '''def ssh_port_under_geofilter():
+    """Порт SSH стоит среди портов геофильтра (установщик это допускает с предупреждением)."""
+    try:
+        geo_ports, _, _ = configured_ports()
+        return bool(set(ssh_ports()) & set(geo_ports))
+    except (OSError, ValueError):
+        return False
+
+
+def show_hits():
+    color = menu_color()
+''', "1.11.1: SSH-порт в геофильтре")
+menu = replace_once(menu, '''    attempts_shown = show_ssh_attempts(say)
+    print("\\nЧего здесь нет")
+    if attempts_shown:
+        say("Попытки входа по SSH взяты из журнала sshd (блок «Перебор на SSH»), а не из файрвола: порт SSH он не фильтрует по странам.")
+''', '''    attempts_shown = show_ssh_attempts(say)
+    ssh_geo = ssh_port_under_geofilter()
+    print("\\nЧего здесь нет")
+    if attempts_shown:
+        if ssh_geo:
+            say("Попытки входа по SSH взяты из журнала sshd (блок «Перебор на SSH»), а не из файрвола: порт SSH стоит в геофильтре, "
+                "поэтому отклонённые подключения из других стран видны выше, в блоке «Из других стран».")
+        else:
+            say("Попытки входа по SSH взяты из журнала sshd (блок «Перебор на SSH»), а не из файрвола: порт SSH он не фильтрует по странам.")
+''', "1.11.1: подпись про SSH, журнал sshd")
+menu = replace_once(menu, '''    elif not attempts_shown:
+        say("Попытки входа по SSH сюда не попадают: порт SSH файрвол по странам не фильтрует (смотрите журнал sshd). "
+            "Если включить ограничение частоты SSH, адреса, превысившие порог, появятся здесь.")
+''', '''    elif not attempts_shown:
+        if ssh_geo:
+            say("Попытки входа по SSH с российских адресов сюда не попадают (смотрите журнал sshd): порт SSH стоит в геофильтре, "
+                "поэтому отклонённые подключения из других стран видны выше, в блоке «Из других стран». "
+                "Если включить ограничение частоты SSH, адреса, превысившие порог, появятся здесь.")
+        else:
+            say("Попытки входа по SSH сюда не попадают: порт SSH файрвол по странам не фильтрует (смотрите журнал sshd). "
+                "Если включить ограничение частоты SSH, адреса, превысившие порог, появятся здесь.")
+''', "1.11.1: подпись про SSH, без журнала")
+
+# №3: root не должен идти по symlink'ам в домашнем каталоге пользователя. Файлы в нём создаются, читаются, правятся
+# и удаляются с правами самого пользователя: подложенная им ссылка даёт доступ только к тому, что ему и так доступно.
+menu = replace_once(menu, '''def add_authorized_key(user, public_line):
+    import pwd
+    path = authorized_keys_path(user)
+    entry = pwd.getpwnam(user)
+    blob = public_key_blob(public_line)
+    if not path.parent.exists():
+        path.parent.mkdir(mode=0o700, parents=True)
+        os.chown(path.parent, entry.pw_uid, entry.pw_gid)
+    current = path.read_text(encoding="utf-8") if path.exists() else ""
+    if any(public_key_blob(line) == blob for line in current.splitlines()):
+        return path
+    created = not path.exists()
+    with path.open("a", encoding="utf-8") as handle:
+        if current and not current.endswith("\\n"):
+            handle.write("\\n")
+        handle.write(public_line.strip() + "\\n")
+    if created:
+        os.chmod(path, 0o600)
+        os.chown(path, entry.pw_uid, entry.pw_gid)
+    return path
+''', '''@contextlib.contextmanager
+def as_user(user):
+    """Работа с файлами от имени пользователя (для root: временно понижаем права)."""
+    import pwd
+    entry = pwd.getpwnam(user)
+    if os.geteuid() != 0 or entry.pw_uid == 0:
+        yield entry
+        return
+    groups, egid = os.getgroups(), os.getegid()
+    os.initgroups(user, entry.pw_gid)
+    os.setegid(entry.pw_gid)
+    os.seteuid(entry.pw_uid)
+    try:
+        yield entry
+    finally:
+        os.seteuid(0)
+        os.setegid(egid)
+        os.setgroups(groups)
+
+
+def under_home(path, entry):
+    home = entry.pw_dir.rstrip("/")
+    return bool(home) and str(path).startswith(home + "/")
+
+
+def user_files(user, path):
+    """Контекст для файла: в домашнем каталоге с правами пользователя, вне него (например, /etc/ssh/authorized_keys) как есть."""
+    import pwd
+    return as_user(user) if under_home(path, pwd.getpwnam(user)) else contextlib.nullcontext()
+
+
+def add_authorized_key(user, public_line):
+    import pwd
+    path = authorized_keys_path(user)
+    entry = pwd.getpwnam(user)
+    blob = public_key_blob(public_line)
+    inside = under_home(path, entry)
+    with (as_user(user) if inside else contextlib.nullcontext()):
+        if not path.parent.exists():
+            path.parent.mkdir(mode=0o700, parents=True)
+            if not inside:
+                os.chown(path.parent, entry.pw_uid, entry.pw_gid)
+        current = path.read_text(encoding="utf-8") if path.exists() else ""
+        if any(public_key_blob(line) == blob for line in current.splitlines()):
+            return path
+        created = not path.exists()
+        with path.open("a", encoding="utf-8") as handle:
+            if current and not current.endswith("\\n"):
+                handle.write("\\n")
+            handle.write(public_line.strip() + "\\n")
+        if created:
+            os.chmod(path, 0o600)
+            if not inside:
+                os.chown(path, entry.pw_uid, entry.pw_gid)
+    return path
+''', "1.11.1: authorized_keys без symlink-атак")
+menu = replace_once(menu, '''def remove_authorized_key(user, public_line):
+    try:
+        path = authorized_keys_path(user)
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    except (OSError, KeyError):
+        return
+    blob = public_key_blob(public_line)
+    kept = [line for line in lines if public_key_blob(line) != blob]
+    if len(kept) != len(lines):
+        with path.open("w", encoding="utf-8") as handle:  # на месте: владелец и права файла не меняются
+            handle.write("".join(kept))
+''', '''def remove_authorized_key(user, public_line):
+    try:
+        path = authorized_keys_path(user)
+        context = user_files(user, path)
+    except (OSError, KeyError):
+        return
+    with context:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        except OSError:
+            return
+        blob = public_key_blob(public_line)
+        kept = [line for line in lines if public_key_blob(line) != blob]
+        if len(kept) != len(lines):
+            with path.open("w", encoding="utf-8") as handle:  # на месте: владелец и права файла не меняются
+                handle.write("".join(kept))
+''', "1.11.1: удаление ключа без symlink-атак")
+menu = replace_once(menu, '''def wipe_ssh_private(item):
+    path = Path(item.get("file", ""))
+    if path.is_file():
+        if shutil.which("shred"):
+            subprocess.run(["shred", "-u", str(path)], check=False, capture_output=True)
+        path.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        path.parent.rmdir()
+''', '''def wipe_ssh_private(item):
+    path = Path(item.get("file", ""))
+    try:
+        context = user_files(item.get("user", "root"), path)
+    except KeyError:
+        return  # пользователя уже нет, домашний каталог не наш
+    with context:
+        if path.is_symlink():
+            path.unlink(missing_ok=True)  # подложенная ссылка: убираем её саму, а не то, куда она ведёт
+        elif path.is_file():
+            with contextlib.suppress(OSError):  # перед удалением затираем содержимое
+                with path.open("r+b") as handle:
+                    handle.write(os.urandom(path.stat().st_size))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            path.parent.rmdir()
+''', "1.11.1: затирание ключа без symlink-атак")
+menu = replace_once(menu, '''    directory = Path(entry.pw_dir) / ".fw-key"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    os.chown(directory, entry.pw_uid, entry.pw_gid)
+    stamp = now.strftime("%Y%m%d-%H%M")
+    path, number = directory / f"fw-key-{stamp}.pem", 1
+    while path.exists() or Path(str(path) + ".pub").exists():
+        number += 1
+        path = directory / f"fw-key-{stamp}-{number}.pem"
+    comment = "fw-menu " + now.strftime("%Y-%m-%d")
+    generate_ssh_key(path, comment, with_passphrase)
+    public_path = Path(str(path) + ".pub")
+    public_line = public_path.read_text(encoding="utf-8").strip()
+    public_path.unlink(missing_ok=True)
+    os.chmod(path, 0o600)
+    os.chown(path, entry.pw_uid, entry.pw_gid)
+    add_authorized_key(user, public_line)
+''', '''    directory = Path(entry.pw_dir) / ".fw-key"
+    stamp = now.strftime("%Y%m%d-%H%M")
+    comment = "fw-menu " + now.strftime("%Y-%m-%d")
+    # Ключ рождается в закрытом каталоге root, а в домашний каталог пишется с правами самого пользователя:
+    # подложенная им ссылка не даст root записать или передать во владение чужой файл.
+    with tempfile.TemporaryDirectory(prefix=".fw-key-", dir=DIRECTORY) as scratch:
+        generated = Path(scratch) / "key"
+        generate_ssh_key(generated, comment, with_passphrase)
+        private_bytes = generated.read_bytes()
+        public_line = Path(str(generated) + ".pub").read_text(encoding="utf-8").strip()
+    with as_user(user):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        number = 1
+        while True:
+            path = directory / (f"fw-key-{stamp}.pem" if number == 1 else f"fw-key-{stamp}-{number}.pem")
+            try:
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                break
+            except FileExistsError:
+                number += 1
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(private_bytes)
+        os.chmod(path, 0o600)
+    add_authorized_key(user, public_line)
+''', "1.11.1: создание ключа без symlink-атак")
+menu = replace_once(menu, '''        private = Path(item["file"]).read_text(encoding="utf-8").strip()
+    except OSError:''', '''        path = Path(item["file"])
+        with user_files(item.get("user", "root"), path):
+            private = path.read_text(encoding="utf-8").strip()
+    except (OSError, KeyError):''', "1.11.1: показ ключа без symlink-атак")
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):

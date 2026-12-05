@@ -380,5 +380,113 @@ class InterruptedApply(Base):
         self.assertEqual(seen, [])
 
 
+class RdapAndCountry(Base):
+    TOKEN = "-----BEGIN TOKEN-----0583"
+
+    def test_rdap_junk_name_is_dropped(self):
+        text = json.dumps({"name": self.TOKEN, "country": "CA", "entities": [
+            {"roles": ["registrant"], "vcardArray": ["vcard", [["fn", {}, "text", self.TOKEN]]]}]})
+        self.assertEqual(self.menu.parse_rdap_owner(text), ("", "CA"))
+
+    def test_rdap_good_name_still_works(self):
+        text = json.dumps({"name": "NET-1", "country": "NL", "entities": [
+            {"roles": ["registrant"], "vcardArray": ["vcard", [["fn", {}, "text", "Modat B.V."]]]}]})
+        self.assertEqual(self.menu.parse_rdap_owner(text), ("Modat B.V.", "NL"))
+
+    def stub(self, whois_text, rdap_text):
+        self.menu.fetch_ripe = lambda address: json.dumps({"data": {"asns": []}})  # сеть не анонсируется
+        self.menu.fetch_whois = lambda address: whois_text
+        self.menu.fetch_rdap = lambda address: rdap_text
+
+    def test_country_alone_is_not_an_owner_and_rdap_is_asked(self):
+        self.stub(whois(("descr", self.TOKEN), ("country", "CA")), json.dumps({"name": "Modat B.V.", "country": "CA"}))
+        owner = self.menu.lookup_owner("85.217.149.22")
+        self.assertNotEqual(owner, "CA")
+        self.assertIn("Modat", owner)
+
+    def test_junk_from_rdap_is_not_stored_in_the_cache(self):
+        self.stub("", json.dumps({"name": self.TOKEN, "country": "CA"}))  # whois пуст: идём на RDAP, а он отдаёт мусор
+        owner = self.menu.lookup_owner("85.217.149.22")
+        self.assertNotIn("TOKEN", owner)
+        cache = self.dir / self.menu.OWNER_CACHE_FILE
+        self.assertTrue(not cache.exists() or "TOKEN" not in cache.read_text(encoding="utf-8"))
+
+    def test_old_cache_entry_with_truncated_hex_is_asked_again(self):
+        now = int(time.time())
+        (self.dir / self.menu.OWNER_CACHE_FILE).write_text(
+            json.dumps({"85.217.149.22": ["0583a1b2c3d4e5f60718a9b0c1d2e3f4…, CA, AS209334", now - 60]}), encoding="utf-8")
+        self.menu.fetch_ripe = lambda address: ripe("MODAT-01 Modat B.V.", 209334)
+        self.menu.fetch_whois = lambda address: whois(("netname", "NL-MODAT-20050118"), ("country", "CA"))
+        self.menu.fetch_rdap = lambda address: ""
+        self.assertIn("Modat", self.menu.lookup_owner("85.217.149.22"))
+
+    def test_truncated_junk_is_still_junk_and_names_with_dots_are_not(self):
+        self.assertTrue(self.menu.junk_name("0583a1b2c3d4e5f60718a9b0c1d2e3f4…"))
+        self.assertFalse(self.menu.junk_name("Hetzner Online GmbH…"))
+
+
+class RateShapes(Base):
+    LIMIT = {"limit": {"rate": 20, "burst": 10, "per": "minute", "inv": True}}
+
+    def test_old_meter_shape(self):
+        expr = [{"meter": {"key": {}, "stmt": self.LIMIT, "name": "ssh4"}}]
+        self.assertEqual(self.menu.rule_rate(expr), 20)
+
+    def test_new_update_shape_with_stmt_list(self):
+        expr = [{"set": {"op": "update", "elem": {"val": {"payload": {"protocol": "ip", "field": "saddr"}}, "timeout": 300},
+                         "stmt": [self.LIMIT], "set": "@ssh4"}}]
+        self.assertEqual(self.menu.rule_rate(expr), 20)
+
+    def test_new_update_shape_with_limit_inside_elem(self):
+        expr = [{"set": {"op": "update", "elem": {"val": {}, "timeout": 300, "stmt": [self.LIMIT]}, "set": "@ssh4"}}]
+        self.assertEqual(self.menu.rule_rate(expr), 20)
+
+    def test_per_second_is_converted(self):
+        expr = [{"set": {"op": "update", "elem": {}, "stmt": [{"limit": {"rate": 2, "per": "second"}}], "set": "@s"}}]
+        self.assertEqual(self.menu.rule_rate(expr), 120)
+
+    def test_plain_add_to_a_set_is_not_a_rate(self):
+        self.assertIsNone(self.menu.rule_rate([{"set": {"op": "add", "elem": {}, "set": "@sr4", "stmt": [self.LIMIT]}}]))
+        self.assertIsNone(self.menu.rule_rate([{"set": {"op": "add", "elem": {}, "set": "@sr4"}}, {"drop": None}]))
+
+    def test_status_line_for_the_new_shape(self):
+        items = [{"chain": {"family": "inet", "table": "fw", "name": "input", "type": "filter", "hook": "input", "prio": -10,
+                            "policy": "accept"}},
+                 {"rule": {"family": "inet", "table": "fw", "chain": "input", "comment": "ssh-rate", "expr": [
+                     {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": {"set": [22]}}},
+                     {"set": {"op": "update", "elem": {}, "stmt": [self.LIMIT], "set": "@ssh4"}},
+                     {"counter": {"packets": 0, "bytes": 0}}, {"drop": None}]}}]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.menu.explain_rules(items)
+        self.assertIn("не больше 20 новых подключений в минуту", out.getvalue())
+
+
+class SshCaptionWithGeo(SshCaption):
+    def screen_geo(self, outputs):
+        self.menu.configured_ports = lambda: ({22, 443}, set(), "input")
+        self.menu.ssh_ports = lambda: [22]
+        return self.screen(outputs)
+
+    def test_caption_does_not_claim_no_country_filter_when_ssh_is_in_geo(self):
+        text = self.screen_geo({"ss4": SET_TEXT.replace("bs4", "ss4")})
+        self.assertIn("порт SSH стоит в геофильтре", text)
+        self.assertNotIn("по странам не фильтрует", text)
+
+    def test_default_caption_stays_when_ssh_is_not_in_geo(self):
+        self.menu.configured_ports = lambda: ({443}, set(), "input")
+        self.menu.ssh_ports = lambda: [22]
+        text = self.screen({"ss4": SET_TEXT.replace("bs4", "ss4")})
+        self.assertIn("порт SSH файрвол по странам не фильтрует", text)
+        self.assertNotIn("стоит в геофильтре", text)
+
+    def test_broken_probe_falls_back_to_the_default_caption(self):
+        def broken():
+            raise OSError("bash не отвечает")
+        self.menu.configured_ports = broken
+        text = self.screen({"ss4": SET_TEXT.replace("bs4", "ss4")})
+        self.assertIn("порт SSH файрвол по странам не фильтрует", text)
+
+
 if __name__ == "__main__":
     unittest.main()

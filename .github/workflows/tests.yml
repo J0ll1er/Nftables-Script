@@ -1,0 +1,18 @@
+name: Тесты
+
+# Набор тестов из dev/tests одним процессом. Часть проверок идёт на настоящем nft и требует root.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ставим nftables
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nftables
+      - name: Тесты
+        run: sudo -E env "PATH=$PATH" bash dev/run-tests.sh

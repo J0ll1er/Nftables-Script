@@ -5666,6 +5666,246 @@ menu = replace_once(menu, '''        private = Path(item["file"]).read_text(enco
             private = path.read_text(encoding="utf-8").strip()
     except (OSError, KeyError):''', "1.11.1: показ ключа без symlink-атак")
 
+# ---------------------------------------------------------------- 1.11.1: аудит, раунд 2
+def replace_between(source, start, end, new, label):
+    if source.count(start) != 1 or source.count(end) != 1:
+        sys.exit(f"{label}: маркеры найдены {source.count(start)} и {source.count(end)} раз")
+    first = source.index(start)
+    last = source.index(end)
+    if last < first:
+        sys.exit(f"{label}: конец раньше начала")
+    return source[:first] + new + source[last:]
+
+
+# Находка 3: неверный CONFIRM_TIMEOUT не должен оставлять блокировку применения занятой.
+menu = replace_once(menu, '''    timeout = confirm_timeout()
+    token = uuid.uuid4().hex
+''', '''    try:
+        timeout = confirm_timeout()
+    except ValueError as error:
+        os.close(lock_fd)
+        print(f"Применение не начато: {error}. Правила не менялись.")
+        return
+    token = uuid.uuid4().hex
+''', "1.11.1: CONFIRM_TIMEOUT до блокировки")
+
+# Находка 2: повторный откат после прерванного не стирает уже возвращённые fw.nft и geo.count.
+menu = replace_once(menu, '''        snapshot = state / "fw.nft"
+        if snapshot.exists():
+            os.replace(snapshot, DIRECTORY / "fw.nft")
+        else:
+            (DIRECTORY / "fw.nft").unlink(missing_ok=True)
+        count_snapshot = state / "geo.count"
+        if count_snapshot.exists():
+            os.replace(count_snapshot, DIRECTORY / "geo.count")
+        else:
+            (DIRECTORY / "geo.count").unlink(missing_ok=True)
+''', '''        # Отметка ставится до переноса: если откат оборвался после него, повтор не примет возвращённый файл за отсутствующий.
+        for name in ("fw.nft", "geo.count"):
+            saved, mark = state / name, state / (".restored-" + name)
+            if saved.exists():
+                mark.touch()
+                os.replace(saved, DIRECTORY / name)
+            elif not mark.exists():
+                (DIRECTORY / name).unlink(missing_ok=True)
+''', "1.11.1: откат идемпотентен")
+
+# Находка 10: сбой отката внутри обработчика ошибки не должен ронять меню и гасить таймеры отката.
+menu = replace_once(menu, '''        print(f"Ошибка применения: {error}. Восстанавливаю прежние правила.")
+        rollback_rules(token, locked=True)
+''', '''        print(f"Ошибка применения: {error}. Восстанавливаю прежние правила.")
+        try:
+            rollback_rules(token, locked=True)
+        except (OSError, subprocess.CalledProcessError) as rollback_error:
+            print(f"Откат не удался: {rollback_error}. Таймер отката остаётся и повторит его позже.")
+            paint(31, "ИТОГ: ОШИБКА — откат не завершён, таймер отката повторит его (смотри «Журнал ошибок»)")
+            return
+''', "1.11.1: сбой отката в обработчике")
+
+# Находки 1 и 11: ключи вне домашнего каталога без chown пользователю и без хождения по ссылкам.
+menu = replace_between(menu, "def add_authorized_key(user, public_line):", "def remove_authorized_key(user, public_line):", '''def add_authorized_key(user, public_line):
+    import errno
+    import pwd
+    path = authorized_keys_path(user)
+    entry = pwd.getpwnam(user)
+    blob = public_key_blob(public_line)
+    inside = under_home(path, entry)
+    with (as_user(user) if inside else contextlib.nullcontext()):
+        if not path.parent.exists():
+            # Вне дома каталог остаётся у root: отданный пользователю, он позволил бы подложить ссылку на чужой файл.
+            path.parent.mkdir(mode=0o700 if inside else 0o755, parents=True)
+        created = False
+        try:
+            descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_NOFOLLOW,
+                                 0o600 if inside else 0o644)
+            created = True
+        except FileExistsError:
+            try:
+                descriptor = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    raise PermissionError(f"{path} подменён ссылкой, ключ не добавлен") from None
+                raise
+        with os.fdopen(descriptor, "r+", encoding="utf-8") as handle:
+            if created:
+                os.fchmod(handle.fileno(), 0o600 if inside else 0o644)  # sshd читает файл от имени пользователя
+            handle.seek(0)
+            current = handle.read()
+            if any(public_key_blob(line) == blob for line in current.splitlines()):
+                return path
+            if current and not current.endswith("\\n"):
+                handle.write("\\n")
+            handle.write(public_line.strip() + "\\n")
+    return path
+
+
+''', "1.11.1: add_authorized_key без ссылок")
+menu = replace_between(menu, "def remove_authorized_key(user, public_line):", "def wipe_ssh_private(item):", '''def remove_authorized_key(user, public_line):
+    import errno
+    try:
+        path = authorized_keys_path(user)
+        context = user_files(user, path)
+    except (OSError, KeyError):
+        return
+    with context:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        except OSError:
+            return
+        blob = public_key_blob(public_line)
+        kept = [line for line in lines if public_key_blob(line) != blob]
+        if len(kept) != len(lines):
+            try:
+                descriptor = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)  # на месте: владелец и права не меняются
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    raise PermissionError(f"{path} подменён ссылкой, файл не изменён") from None
+                raise
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write("".join(kept))
+
+
+''', "1.11.1: remove_authorized_key без ссылок")
+menu = replace_between(menu, "def wipe_ssh_private(item):", "def ssh_login_log(since):", '''def wipe_ssh_private(item):
+    import errno
+    path = Path(item.get("file", ""))
+    try:
+        context = user_files(item.get("user", "root"), path)
+    except KeyError:
+        return  # пользователя уже нет, домашний каталог не наш
+    with context:
+        try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            descriptor = None
+        except OSError as error:
+            descriptor = None
+            if error.errno != errno.EISDIR:
+                path.unlink(missing_ok=True)  # подложенная ссылка или недоступный файл: убираем сам путь, а не то, куда он ведёт
+        if descriptor is not None:
+            regular = False
+            try:
+                info = os.fstat(descriptor)
+                regular = stat.S_ISREG(info.st_mode)
+                if regular:  # перед удалением затираем содержимое: проверка и запись идут по одному дескриптору
+                    os.write(descriptor, os.urandom(info.st_size))
+                    os.fsync(descriptor)
+            except OSError:
+                pass
+            finally:
+                os.close(descriptor)
+            if regular:
+                path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            path.parent.rmdir()
+
+
+''', "1.11.1: wipe_ssh_private по дескриптору")
+
+# Находка 5: OpenSSH 10.4+ печатает sshd -T в смешанном регистре.
+menu = replace_once(menu, 'for key, _, value in [line.partition(" ")] if key == "port" and value.isdigit()})',
+                    'for key, _, value in [line.partition(" ")] if key.casefold() == "port" and value.isdigit()})',
+                    "1.11.1: port без учёта регистра")
+menu = replace_once(menu, 'if key == "authorizedkeysfile" and value.split():',
+                    'if key.casefold() == "authorizedkeysfile" and value.split():', "1.11.1: authorizedkeysfile без учёта регистра")
+menu = replace_once(menu, '        if key == "pubkeyauthentication":',
+                    '        if key.casefold() == "pubkeyauthentication":', "1.11.1: pubkeyauthentication без учёта регистра")
+upd = replace_once(upd, """awk '$1=="port" {print $2}'""", """awk 'tolower($1)=="port" {print $2}'""", "1.11.1: update-fw порт 1")
+upd = replace_once(upd, """awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }' | sort -un | tr""",
+                   """awk 'tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2 }' | sort -un | tr""", "1.11.1: update-fw порт 2")
+
+# Находка 6: при удалении скрипта таймер зачистки ключей и неиспользованные ключи не остаются.
+menu = replace_once(menu, '''def sweep_ssh_keys():
+''', '''def drop_pending_ssh_keys():
+    # После удаления скрипта зачистка по таймеру уже не сработает: неиспользованные ключи убираем сразу.
+    for item in load_ssh_keys():
+        if item.get("state") == "pending":
+            with contextlib.suppress(OSError, ValueError, KeyError):
+                wipe_ssh_private(item)
+            with contextlib.suppress(OSError, ValueError, KeyError):
+                remove_authorized_key(item.get("user", "root"), item.get("pub", ""))
+
+
+def sweep_ssh_keys():
+''', "1.11.1: зачистка ключей при удалении")
+menu = replace_once(menu, '["systemctl", "stop", "fw-blocklist-*.timer", "fw-rollback-*.timer", "fw-update-retry.timer"]',
+                    '["systemctl", "stop", "fw-blocklist-*.timer", "fw-rollback-*.timer", "fw-update-retry.timer",\n                        SSH_SWEEP_UNIT + ".timer"]',
+                    "1.11.1: остановка таймера зачистки при удалении")
+menu = replace_once(menu, '            DIRECTORY.rename(backup / "fw")\n',
+                    '            drop_pending_ssh_keys()\n            DIRECTORY.rename(backup / "fw")\n', "1.11.1: зачистка ключей до переноса каталога")
+
+# Находка 7: мусор вместо названия владельца отсекается и в ответе RIPEstat.
+menu = replace_once(menu, '''        return f"{holder} AS{int(first['asn'])}" if holder else f"AS{int(first['asn'])}"''',
+                    '''        if junk_name(holder):
+            holder = ""  # токен или ключ вместо названия: показываем только номер AS
+        return f"{holder} AS{int(first['asn'])}" if holder else f"AS{int(first['asn'])}"''', "1.11.1: holder без мусора")
+
+# Находка 8: запись, которую нормализатор не принимает (слишком широкая сеть), не мешает удалять остальные.
+menu = replace_once(menu, '''    targets = {normalize(values[int(item) - 1]) for item in selected}''', '''    def normal(value):
+        try:
+            return normalize(value)
+        except ValueError:
+            return "".join(value.split())  # запись, которую нормализатор уже не принимает (слишком широкая сеть)
+
+    targets = {normal(values[int(item) - 1]) for item in selected}''', "1.11.1: удаление при широкой записи 1")
+menu = replace_once(menu, 'if not value or normalize(value) not in targets:', 'if not value or normal(value) not in targets:',
+                    "1.11.1: удаление при широкой записи 2")
+
+# Находка 9: ssh-keys.json с полями неверного типа не роняет меню.
+menu = replace_between(menu, "def load_ssh_keys():", "def save_ssh_keys(items):", '''def clean_ssh_item(entry):
+    # Файл пишет root, но его могли испортить вручную: поля с неверным типом заменяем безопасными значениями.
+    item = dict(entry)
+    for key in ("id", "file", "pub", "fingerprint", "comment", "state"):
+        if not isinstance(item.get(key), str):
+            item[key] = ""
+    if not isinstance(item.get("user"), str) or not item["user"]:
+        item["user"] = "root"
+    for key in ("created", "used"):
+        if isinstance(item.get(key), bool) or not isinstance(item.get(key), (int, float)):
+            item.pop(key, None)
+    return item
+
+
+def load_ssh_keys():
+    try:
+        data = json.loads(SSH_KEYS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [clean_ssh_item(item) for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+
+''', "1.11.1: load_ssh_keys с проверкой типов")
+
+# Находка 12: лимит отбрасывает лишние новые подключения, а не блокирует адрес на 5 минут.
+menu = replace_once(menu, 'подключениях можно заблокировать самого себя на 5 минут.',
+                    'подключениях можно временно заблокировать самого себя (обычно хватает минуты паузы).', "1.11.1: текст лимита 1")
+menu = replace_once(menu, 'этот адрес будет заблокирован на 5 минут. Доверенные адреса лимитом не затрагиваются.',
+                    'лишние подключения с этого адреса будут отбрасываться (обычно хватает минуты паузы). Доверенные адреса лимитом не затрагиваются.',
+                    "1.11.1: текст лимита 2")
+menu = replace_once(menu, 'лимит может заблокировать тебя на 5 минут.', 'лимит может временно заблокировать тебя (обычно хватает минуты паузы).',
+                    "1.11.1: текст лимита 3")
+
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):

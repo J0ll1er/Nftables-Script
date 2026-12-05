@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import unicodedata
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -813,8 +814,8 @@ class Sanitize(unittest.TestCase):
         class Result:
             returncode = 0
             stdout = "8.8.4.4 host.evil\x1b[2J.example.com\n"
-        self.menu.subprocess.run = lambda *args, **kwargs: Result()
-        self.assertClean(self.menu.reverse_name("8.8.4.4"))
+        with mock.patch.object(self.menu.subprocess, "run", lambda *args, **kwargs: Result()):
+            self.assertClean(self.menu.reverse_name("8.8.4.4"))
 
     def test_process_name_from_ss_is_cleaned(self):
         line = 'tcp LISTEN 0 4096 0.0.0.0:8080 0.0.0.0:* users:(("evil\x1b[2Jd",pid=1,fd=3))'

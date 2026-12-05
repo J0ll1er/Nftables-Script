@@ -337,11 +337,64 @@ class SshKeySymlinks(unittest.TestCase):
         self.menu.remove_authorized_key("fwtest", item["pub"])
         self.assertNotIn(blob("a"), self.authorized.read_text())
 
-    def test_authorized_keys_outside_home_keep_the_old_behaviour(self):
-        outside = self.tmp / "etc-ssh"
-        outside.mkdir()
-        target = outside / "fwtest"
+    def test_outside_home_file_stays_with_root_and_is_readable_by_sshd(self):
+        # Каталог и файл вне дома остаются у root: отданный пользователю каталог позволил бы подложить ссылку на чужой файл.
+        target = self.tmp / "keys" / "fwtest" / "authorized_keys"
         self.menu.authorized_keys_path = lambda user: target
         self.menu.add_authorized_key("fwtest", f"ssh-ed25519 {blob('a')} c")
         self.assertIn(blob("a"), target.read_text())
-        self.assertEqual(os.stat(target).st_uid, self.NOBODY)
+        self.assertEqual((os.stat(target).st_uid, os.stat(target).st_mode & 0o777), (0, 0o644))
+        self.assertEqual((os.stat(target.parent).st_uid, os.stat(target.parent).st_mode & 0o777), (0, 0o755))
+
+    def legacy_outside(self):
+        """Каталог вне дома, уже отданный пользователю прежней версией скрипта (chown), и чужой файл root рядом."""
+        folder = self.tmp / "keys" / "fwtest"
+        folder.mkdir(parents=True)
+        os.chown(folder, self.NOBODY, self.NOBODY)
+        target = folder / "authorized_keys"
+        self.menu.authorized_keys_path = lambda user: target
+        victim = self.victim / "root_authorized_keys"
+        victim.write_text("ssh-ed25519 " + blob("r") + " root\n")
+        os.symlink(victim, target)
+        os.lchown(target, self.NOBODY, self.NOBODY)
+        self.__class__._victim_files = ["root_authorized_keys"]
+        self.addCleanup(setattr, self.__class__, "_victim_files", [])
+        return target, victim
+
+    def test_outside_home_symlink_in_a_user_owned_directory_is_refused(self):
+        target, victim = self.legacy_outside()
+        with self.assertRaises(PermissionError):
+            self.menu.add_authorized_key("fwtest", f"ssh-ed25519 {blob('a')} c")
+        self.assertNotIn(blob("a"), victim.read_text())
+        self.assertEqual(os.stat(victim).st_uid, 0)
+
+    def test_outside_home_remove_does_not_rewrite_the_file_behind_a_symlink(self):
+        target, victim = self.legacy_outside()
+        victim.write_text(f"ssh-ed25519 {blob('a')} c\nssh-ed25519 {blob('r')} root\n")
+        with self.assertRaises(PermissionError):
+            self.menu.remove_authorized_key("fwtest", f"ssh-ed25519 {blob('a')} c")
+        self.assertIn(blob("a"), victim.read_text())
+
+    def test_outside_home_wipe_removes_the_link_not_the_target(self):
+        target, victim = self.legacy_outside()
+        self.menu.wipe_ssh_private({"file": str(target), "user": "fwtest"})
+        self.assertFalse(target.is_symlink() or target.exists())
+        self.assertIn(blob("r"), victim.read_text())
+
+    def test_wipe_overwrites_and_removes_a_regular_file_and_ignores_a_missing_one(self):
+        directory = self.home / ".fw-key"
+        directory.mkdir()
+        os.chown(directory, self.NOBODY, self.NOBODY)
+        private = directory / "k.pem"
+        private.write_text("secret-secret-secret")
+        os.chown(private, self.NOBODY, self.NOBODY)
+        self.menu.wipe_ssh_private({"file": str(private), "user": "fwtest"})
+        self.assertFalse(private.exists())
+        self.menu.wipe_ssh_private({"file": str(private), "user": "fwtest"})  # повторно: файла уже нет, ошибки нет
+
+    def test_wipe_leaves_a_directory_alone(self):
+        folder = self.home / "not-a-file"
+        folder.mkdir()
+        os.chown(folder, self.NOBODY, self.NOBODY)
+        self.menu.wipe_ssh_private({"file": str(folder), "user": "fwtest"})
+        self.assertTrue(folder.is_dir())

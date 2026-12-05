@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -92,7 +93,9 @@ class MenuDownloads(unittest.TestCase):
         def run(command, **kwargs):
             self.calls.append(command)
             return types.SimpleNamespace(returncode=code, stdout=payload, stderr="")
-        self.menu.subprocess.run = run
+        patcher = mock.patch.object(self.menu.subprocess, "run", run)  # без утечки подмены в другие модули
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_release_text_over_limit_is_refused(self):
         self.fake_run(b"x" * 101)

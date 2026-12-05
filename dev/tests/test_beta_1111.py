@@ -1,9 +1,11 @@
 """1.11.1: мусор вместо имени владельца, миллисекунды в сроке записи, подпись про SSH, хук prerouting для Docker."""
 import contextlib
+import fcntl
 import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -380,6 +382,28 @@ class InterruptedApply(Base):
         self.assertEqual(seen, [])
 
 
+    def test_invalid_confirm_timeout_does_not_hold_the_apply_lock(self):
+        def bad():
+            raise ValueError("CONFIRM_TIMEOUT должен быть положительным числом секунд")
+        self.menu.confirm_timeout = bad
+        text = self.apply()
+        self.assertIn("Применение не начато", text)
+        self.assertIn("CONFIRM_TIMEOUT", text)
+        descriptor = os.open(self.dir / ".apply.lock", os.O_RDWR)
+        self.addCleanup(os.close, descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)  # блокировка свободна: BlockingIOError не бросается
+        self.assert_rules_untouched()
+
+    def test_failed_rollback_inside_the_error_handler_does_not_escape(self):
+        def broken(token, locked=False):
+            raise subprocess.CalledProcessError(1, "nft")
+        self.menu.rollback_rules = broken
+        text = self.apply(update_code=1)
+        self.assertIn("откат не завершён", text)
+        self.assertEqual([call for call in self.calls if call[:2] == ["systemctl", "stop"]], [],
+                         "таймеры отката нельзя гасить, пока откат не выполнен")
+
+
 class RdapAndCountry(Base):
     TOKEN = "-----BEGIN TOKEN-----0583"
 
@@ -486,6 +510,148 @@ class SshCaptionWithGeo(SshCaption):
         self.menu.configured_ports = broken
         text = self.screen({"ss4": SET_TEXT.replace("bs4", "ss4")})
         self.assertIn("порт SSH файрвол по странам не фильтрует", text)
+
+
+class RollbackTwice(Base):
+    """Повторный откат после прерванного не стирает то, что первый уже вернул (раунд 2, находка 2)."""
+
+    def prepare(self, snapshots):
+        self.token = "b" * 32
+        self.state = self.dir / (".rollback-" + self.token)
+        self.state.mkdir()
+        if snapshots:
+            (self.state / "fw.nft").write_text("OLD")
+            (self.state / "geo.count").write_text("7")
+        (self.dir / "fw.nft").write_text("NEW")
+        (self.dir / "geo.count").write_text("9")
+        (self.dir / "confirmed").mkdir()
+        self.menu.quiet = lambda *command: False
+
+    def test_second_rollback_keeps_files_that_the_first_one_restored(self):
+        self.prepare(True)
+        calls = []
+
+        def restore(source):
+            calls.append(source)
+            if len(calls) == 1:
+                raise OSError("прервали на возврате настроек")
+            return []
+        self.menu.restore_settings = restore
+        with mock.patch("subprocess.run"), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(OSError):
+                self.menu.rollback_rules(self.token)
+            self.menu.rollback_rules(self.token)
+        self.assertEqual((self.dir / "fw.nft").read_text(), "OLD")
+        self.assertEqual((self.dir / "geo.count").read_text(), "7")
+        self.assertFalse(self.state.exists())
+
+    def test_files_that_did_not_exist_before_apply_are_removed(self):
+        self.prepare(False)
+        self.menu.restore_settings = lambda source: []
+        with mock.patch("subprocess.run"), contextlib.redirect_stdout(io.StringIO()):
+            self.menu.rollback_rules(self.token)
+        self.assertFalse((self.dir / "fw.nft").exists())
+        self.assertFalse((self.dir / "geo.count").exists())
+        self.assertFalse(self.state.exists())
+
+
+class SshdMixedCase(Base):
+    """OpenSSH новее 10.3 печатает sshd -T в смешанном регистре (раунд 2, находка 5)."""
+    OUTPUT = "Port 2222\nPort 22\nPubkeyAuthentication no\nAuthorizedKeysFile /etc/ssh/keys/%u .ssh/authorized_keys\n"
+
+    def test_ports_are_found(self):
+        self.menu.probe_output = lambda *command, **kwargs: self.OUTPUT
+        self.assertEqual(self.menu.ssh_ports(), [22, 2222])
+
+    def test_pubkey_authentication_is_found(self):
+        self.menu.probe_output = lambda *command, **kwargs: self.OUTPUT
+        self.assertFalse(self.menu.pubkey_auth_enabled())
+
+    def test_authorized_keys_file_is_found(self):
+        self.menu.probe_output = lambda *command, **kwargs: self.OUTPUT
+        self.assertEqual(self.menu.authorized_keys_path("root"), Path("/etc/ssh/keys/root"))
+
+    def test_updater_reads_ports_in_any_case(self):
+        text = (ROOT / "build" / "update-fw.sh").read_text(encoding="utf-8")
+        for program in ("""awk 'tolower($1)=="port" {print $2}'""",
+                        """awk 'tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2 }'"""):
+            self.assertIn(program, text)
+            result = subprocess.run(program.split(" ", 1)[0:1] + [program.split("'")[1]], input=self.OUTPUT,
+                                    text=True, capture_output=True, check=True)
+            self.assertEqual(sorted(result.stdout.split()), ["22", "2222"])
+
+
+class RemainingFixes(Base):
+    def test_junk_holder_from_ripestat_shows_only_the_as_number(self):
+        for holder in ("-----BEGIN TOKEN-----", "0123456789abcdef0123456789abcdef"):
+            self.assertEqual(self.menu.parse_ripe_owner(ripe(holder, 8075)), "AS8075")
+        self.assertEqual(self.menu.parse_ripe_owner(ripe("Example Corp", 8075)), "Example Corp AS8075")
+
+    def test_manual_entries_can_be_removed_while_a_too_wide_one_is_listed(self):
+        self.menu.EXTRA = self.dir / "extra.txt"
+        self.menu.EXTRA.write_text("203.0.113.0/24\n0.0.0.0/3\n198.51.100.7\n")
+        answers = iter(["1", "1", "да"])
+        self.menu.input = lambda prompt="": next(answers)
+        self.menu.offer_apply = lambda: None
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.menu.remove_manual_entries()
+        self.assertEqual(self.menu.EXTRA.read_text().split(), ["0.0.0.0/3", "198.51.100.7"])
+
+    def test_the_too_wide_entry_itself_can_be_removed(self):
+        self.menu.EXTRA = self.dir / "extra.txt"
+        self.menu.EXTRA.write_text("203.0.113.0/24\n0.0.0.0/3\n")
+        answers = iter(["1", "2", "да"])
+        self.menu.input = lambda prompt="": next(answers)
+        self.menu.offer_apply = lambda: None
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.menu.remove_manual_entries()
+        self.assertEqual(self.menu.EXTRA.read_text().split(), ["203.0.113.0/24"])
+
+    def test_broken_ssh_keys_file_does_not_crash(self):
+        self.menu.SSH_KEYS_FILE = self.dir / "ssh-keys.json"
+        self.menu.SSH_KEYS_FILE.write_text(json.dumps([
+            {"state": "pending", "created": "вчера", "user": 5, "pub": 7, "file": 3, "fingerprint": None},
+            {"file": None}, "не словарь", 5]))
+        items = self.menu.load_ssh_keys()
+        self.assertEqual(len(items), 2)
+        for item in items:
+            self.assertEqual(item["user"], "root")
+            for key in ("file", "pub", "fingerprint", "comment", "state", "id"):
+                self.assertIsInstance(item[key], str)
+            self.assertNotIn("created", item)
+        self.menu.ssh_key_used = lambda fingerprint, since: False
+        self.menu.schedule_ssh_sweep = lambda: None
+        self.menu.sweep_ssh_keys()  # не падает
+
+    def test_good_ssh_key_items_are_not_changed(self):
+        self.menu.SSH_KEYS_FILE = self.dir / "ssh-keys.json"
+        item = {"id": "1", "user": "root", "file": "/root/.fw-key/a.pem", "pub": "ssh-ed25519 AAAA c",
+                "fingerprint": "SHA256:x", "comment": "c", "created": 1700000000.5, "state": "pending"}
+        self.menu.SSH_KEYS_FILE.write_text(json.dumps([item]))
+        self.assertEqual(self.menu.load_ssh_keys(), [item])
+
+    def test_uninstall_drops_pending_keys_and_stops_the_sweep_timer(self):
+        self.menu.SSH_KEYS_FILE = self.dir / "ssh-keys.json"
+        pending = {"user": "root", "file": "/root/.fw-key/a.pem", "pub": "ssh-ed25519 AAAA c", "state": "pending"}
+        used = {"user": "root", "file": "/root/.fw-key/b.pem", "pub": "ssh-ed25519 BBBB d", "state": "used"}
+        self.menu.SSH_KEYS_FILE.write_text(json.dumps([pending, used]))
+        wiped, removed = [], []
+        self.menu.wipe_ssh_private = lambda item: wiped.append(item["file"]) or (_ for _ in ()).throw(OSError("нет доступа"))
+        self.menu.remove_authorized_key = lambda user, pub: removed.append(pub)
+        self.menu.drop_pending_ssh_keys()  # ошибка одного шага не мешает следующему
+        self.assertEqual(wiped, ["/root/.fw-key/a.pem"])
+        self.assertEqual(removed, ["ssh-ed25519 AAAA c"])
+        source = (ROOT / "build" / "fw-menu").read_text(encoding="utf-8")
+        stop = source[source.index('"fw-update-retry.timer"'):][:200]
+        self.assertIn('SSH_SWEEP_UNIT + ".timer"', stop)
+        self.assertLess(source.index("drop_pending_ssh_keys()\n            DIRECTORY.rename"),
+                        source.index('DIRECTORY.rename(backup / "fw")'))
+
+    def test_ssh_limit_texts_do_not_promise_a_five_minute_block(self):
+        source = (ROOT / "build" / "fw-menu").read_text(encoding="utf-8")
+        self.assertNotIn("на 5 минут", source)
+        readme = (ROOT.parent / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("подождите 5 минут", readme)
 
 
 if __name__ == "__main__":

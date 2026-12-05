@@ -96,7 +96,7 @@ class RealSsh(unittest.TestCase):
         within = run_scenario(12, 5, "within")
         self.assertEqual(within["recorded"], "none")         # в пределах порога набор пуст
         over = run_scenario(12, 5, "v4")["recorded"]
-        self.assertRegex(over, r"^\{_127\.0\.0\.1_\._22_counter_packets_\d+_bytes_\d+_expires_")
+        self.assertRegex(over, r"^\{_127\.0\.0\.1_\._22_counter_packets_\d+_bytes_\d+_(?:timeout_\d+s_)?expires_")
 
     def test_ipv6_is_limited_too(self):
         result = run_scenario(12, 5, "v6")

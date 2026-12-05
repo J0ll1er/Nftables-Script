@@ -6,6 +6,7 @@ import io
 from pathlib import Path
 import types
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -103,7 +104,9 @@ class Overview(unittest.TestCase):
             ("ufw", "show", "added"): "Added user rules (see 'ufw status' for running firewall):\nufw allow 22/tcp\nufw allow 80/tcp\n",
         }
         self.menu.probe_output = lambda *command: outputs.get(command, "")
-        self.menu.subprocess.run = lambda *a, **k: types.SimpleNamespace(stdout="Status: inactive\n")
+        patcher = mock.patch.object(self.menu.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="Status: inactive\n"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.menu.show_server_overview()
@@ -130,7 +133,9 @@ class Overview(unittest.TestCase):
             ("sshd", "-T"): "port 11022\n",
         }
         self.menu.probe_output = lambda *command: outputs.get(command, "")
-        self.menu.subprocess.run = lambda *a, **k: types.SimpleNamespace(stdout="Status: inactive\n")
+        patcher = mock.patch.object(self.menu.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="Status: inactive\n"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.menu.show_server_overview()

@@ -159,8 +159,11 @@ on_exit() {
 }
 trap on_exit EXIT
 note() {
-  echo "$1" >&2; logline "$1"
-  case "$1" in WARN:*) echo "${1#WARN: }" >> "$WARN_LOG" 2>/dev/null || true ;; esac
+  # Строка может содержать чужой текст (список, ответ API): режем длину и убираем управляющие символы, чтобы ESC не дошёл до терминала.
+  local msg=${1:0:500}
+  msg=$(printf '%s' "$msg" | tr -d '\000-\010\013-\037\177' | tr '\n' ' ')
+  echo "$msg" >&2; logline "$msg"
+  case "$msg" in WARN:*) echo "${msg#WARN: }" >> "$WARN_LOG" 2>/dev/null || true ;; esac
 }
 # paint КОД ТЕКСТ [ПОТОК]: цвет только в терминале (не в журнале systemd) и без NO_COLOR.
 paint() {
@@ -554,7 +557,9 @@ for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="strict").split
     try:
         address = ipaddress.ip_address(line)
     except ValueError:
-        sys.exit("в списке не адрес: " + line[:40])
+        sys.exit("в списке не адрес: " + repr(line[:40]))
+    if address.version == 6 and address.ipv4_mapped:
+        address = address.ipv4_mapped  # ::ffff:10.0.0.5 — это тот же частный адрес, фильтр должен его видеть
     if any(address.version == net.version and address in net for net in SKIP):
         continue
     found.add(address)
@@ -1602,7 +1607,7 @@ def announced_prefixes(asn):
         if payload["status"] != "ok" or resource != asn[2:]:
             raise ValueError("неожиданный результат")
         networks = {parse_network(item["prefix"]) for item in payload["data"]["prefixes"]}
-    except (AttributeError, KeyError, TypeError, ValueError) as error:
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
         raise ValueError(f"RIPEstat вернул некорректный ответ для {asn}") from error
     return sorted(networks, key=lambda network: (network.version, network))
 
@@ -1693,7 +1698,7 @@ def fetch_source(spec):
                 f"https://fastly.jsdelivr.net/gh/{spec}"):
         result = subprocess.run(
             ["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
-             "--connect-timeout", "4", "--max-time", "15", url],
+             "--connect-timeout", "4", "--max-time", "15", "--max-filesize", "20000000", url],
             capture_output=True, check=False)
         if result.returncode == 0:
             return result.stdout.decode("utf-8-sig")
@@ -1721,7 +1726,7 @@ def source_networks(text, limits):
         try:
             network = ipaddress.ip_network(value)
         except ValueError:
-            raise ValueError(f"строка {number} не IP и не подсеть: {value[:60]}") from None
+            raise ValueError(f"строка {number} не IP и не подсеть: {clean_text(value)[:60]}") from None
         if network.prefixlen < limits[network.version]:
             raise ValueError(f"слишком широкая сеть {network} (порог /{limits[network.version]})")
         networks.append(network)
@@ -1886,7 +1891,7 @@ def report_socket_roles(tcp, unix):
             print(f"{name} — TCP {endpoint}")
     for name, endpoint in sorted(unix):
         if name in PROXY_NAMES:
-            print(f"{name} — Unix-сокет {endpoint}")
+            print(f"{name} — Unix-сокет {clean_text(endpoint)}")
     tcp_proxies = {name for name, _ in tcp if name in PROXY_NAMES}
     if tcp_proxies:
         print(f"Внимание: возможный reverse proxy на сервере ({', '.join(sorted(tcp_proxies))}).")
@@ -2116,7 +2121,7 @@ HOOK_BEGIN, HOOK_END = "# BEGIN FW-MENU HOOK", "# END FW-MENU HOOK"
 
 def save_hook(hook):
     """HOOK в управляемом блоке local.conf: он читается после fw.conf и перекрывает его."""
-    managed_block = re.compile(r"(?ms)^" + re.escape(HOOK_BEGIN) + r"\n.*?^" + re.escape(HOOK_END) + r"(?:\n|$)")
+    managed_block = re.compile(r"(?ms)^" + re.escape(HOOK_BEGIN) + r"\n(?:(?!" + re.escape(HOOK_BEGIN) + r").)*?^" + re.escape(HOOK_END) + r"(?:\n|$)")
     with (DIRECTORY / ".api.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         current = LOCAL_CONFIG.read_text(encoding="utf-8") if LOCAL_CONFIG.exists() else ""
@@ -2938,8 +2943,13 @@ def fetch_whois(address):
 def junk_name(value):
     """Строка в поле названия, которая названием не является: ключ или токен вместо имени."""
     value = value.strip().rstrip("…")
-    return value.startswith("-----") or bool(re.fullmatch(r"[0-9A-Fa-f]{16,}", value)) \
-        or bool(re.fullmatch(r"[A-Za-z0-9+/=]{32,}", value))  # без «-» и «_»: длинные имена сетей через дефис настоящие
+    # Токен может стоять и после запятой, и с другими знаками вместо «-----» («=====BEGIN», «-- BEGIN TOKEN --»).
+    for part in (item.strip() for item in value.split(",")):
+        if (re.match(r"[^\w\s]{3,}", part) or re.search(r"\bBEGIN\s+\w*\s*TOKEN\b", part)
+                or re.fullmatch(r"[0-9A-Fa-f]{16,}", part)
+                or re.fullmatch(r"[A-Za-z0-9+/=]{32,}", part)):  # без «-» и «_»: длинные имена сетей через дефис настоящие
+            return True
+    return False
 
 
 def parse_whois_owner(text):
@@ -2957,7 +2967,8 @@ def parse_whois_owner(text):
     for key in [key for key, value in fields.items() if key in ("descr", "orgname", "owner", "netname") and junk_name(value)]:
         fields.pop(key)
     name = next((fields[key] for key in ("descr", "orgname", "owner", "netname") if fields.get(key)), "")
-    return name, fields.get("country", "")
+    country = fields.get("country", "").strip()
+    return name, country if re.fullmatch(r"[A-Za-z]{2}", country) else ""
 
 
 def fetch_rdap(address):
@@ -2990,7 +3001,8 @@ def parse_rdap_owner(text):
                     name = name or ("" if junk_name(candidate) else candidate)
         fallback = clean_text(str(data.get("name") or "")).strip()
         name = name or ("" if junk_name(fallback) else fallback)
-        return name, clean_text(str(data.get("country") or "")).strip()
+        country = clean_text(str(data.get("country") or "")).strip()
+        return name, country if re.fullmatch(r"[A-Za-z]{2}", country) else ""
     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
         return "", ""
 
@@ -3443,6 +3455,10 @@ def status_body(problems):
     loaded = {"loaded": "загружена", "not-found": "отсутствует",
               "masked": "заблокирована", "error": "ошибка загрузки"}.get(service.get("LoadState"), "нет данных")
     result = service.get("Result")
+    if service.get("LoadState") != "loaded":
+        result = None  # у отсутствующей службы systemd тоже отдаёт Result=success
+    elif result == "success" and last_result() == "error":
+        result = "failed"
     last_update = "успешно" if result == "success" else "завершилось с ошибкой" if result else "нет данных"
     print(f"Служба обновления — {loaded}")
     print(f"Последнее обновление — {last_update}")
@@ -3463,8 +3479,13 @@ def status_body(problems):
             print("Сторож правил — неактивен")
             problems.append((33, "сторож правил не запущен: systemctl enable --now fw-watchdog.timer"))
     print("\nЗагруженные правила (счётчики с момента последнего применения правил)", flush=True)
-    table = subprocess.run(["nft", "-j", "list", "table", "inet", "fw"],
-                           text=True, capture_output=True, check=False)
+    try:
+        table = subprocess.run(["nft", "-j", "list", "table", "inet", "fw"],
+                               text=True, errors="replace", capture_output=True, check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"Не удалось выполнить nft: {error}")
+        problems.append((31, "nft недоступен: загруженные правила проверить нельзя"))
+        return
     if table.returncode:
         print(table.stderr.strip() or "Таблица inet fw пока не загружена.")
         problems.append((33, "правила ещё не загружены: «Проверить и применить правила»"))
@@ -3733,7 +3754,7 @@ def ask_wide_networks():
     """Сети, которые шире порога, скрипт пропускает. Здесь их можно подтвердить. True — список изменился."""
     approved = set(read_wide_networks(WIDE_OK))
     items = sorted({(source, network) for source, network in read_wide_networks(WIDE_PENDING, True)
-                    if network not in approved}, key=lambda item: (item[0], str(item[1])))
+                    if network not in approved}, key=lambda item: (-item[1].num_addresses, item[0], str(item[1])))
     if not items:
         return False
     print()
@@ -3743,14 +3764,16 @@ def ask_wide_networks():
         total = f"{network.num_addresses:,}".replace(",", " ")
         print(f"  {network_text(network)} — {total} адресов — источник {source or 'не указан'}")
     if len(items) > 30:
-        print(f"  … и ещё {len(items) - 30}")
+        print(f"  … и ещё {len(items) - 30} (они не подтверждаются этим ответом)")
     answer = input("Блокировать эти сети? Введи «да», Enter — не блокировать: ").strip().casefold()
     if answer != "да":
         print("Сети остаются неблокируемыми. Спросим снова при следующей проверке.")
         return False
     append_entries(WIDE_OK, [f"{network_text(network)}  # подтверждено {datetime.date.today()}, источник {source or '?'}"
-                             for source, network in items])
+                             for source, network in items[:30]])
     print("Сохранено в wide-ok.txt. Эти сети теперь блокируются при каждом обновлении.")
+    if len(items) > 30:
+        print(f"Остальные сети ({len(items) - 30}) не подтверждены: спросим при следующей проверке.")
     return True
 
 
@@ -3898,11 +3921,24 @@ def ssh_ports():
                     for key, _, value in [line.partition(" ")] if key.casefold() == "port" and value.isdigit()})
     if ports:
         return ports
-    for line in read_lines(Path("/etc/ssh/sshd_config")):
-        match = re.match(r"\s*Port\s+(\d+)", line)
-        if match:
-            return [int(match[1])]
-    return [22]
+    import glob
+    found, seen = set(), set()
+
+    def scan(path, depth=0):
+        if depth > 4 or str(path) in seen:
+            return
+        seen.add(str(path))
+        for line in read_lines(Path(path)):
+            match = re.match(r"\s*port\s+(\d+)\s*(?:#.*)?$", line, re.I)
+            if match:
+                found.add(int(match[1]))
+            include = re.match(r"\s*include\s+(.+)", line, re.I)
+            if include:
+                for pattern in include[1].split():
+                    for name in sorted(glob.glob(pattern if pattern.startswith("/") else "/etc/ssh/" + pattern)):
+                        scan(name, depth + 1)
+    scan("/etc/ssh/sshd_config")
+    return sorted(found) or [22]
 
 
 NFT_TABLE_NOTES = {
@@ -4054,11 +4090,19 @@ def ssh_key_user():
     return "root"
 
 
+def unmap_address(text):
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return text
+    return str(getattr(address, "ipv4_mapped", None) or address)
+
+
 def ssh_session_sockets():
     # ((адрес_сервера, порт_сервера), (адрес_клиента, порт_клиента)) текущего SSH-подключения; None — определить не удалось.
     def split(value):
         host, _, port = value.rpartition(":")
-        return host.strip("[]").partition("%")[0], int(port) if port.isdigit() else 0
+        return unmap_address(host.strip("[]").partition("%")[0]), int(port) if port.isdigit() else 0
 
     parts = os.environ.get("SSH_CONNECTION", "").split()
     if len(parts) == 4 and parts[1].isdigit() and parts[3].isdigit():
@@ -4103,7 +4147,10 @@ def authorized_keys_path(user):
         if key.casefold() == "authorizedkeysfile" and value.split():
             spec = value.split()[0]
             break
-    path = spec.replace("%h", home).replace("%u", user).replace("%%", "%")
+    if spec.casefold() == "none":
+        raise ValueError("в sshd_config стоит AuthorizedKeysFile none: sshd не читает файл ключей, ключ добавить нельзя")
+    uid = str(pwd.getpwnam(user).pw_uid)
+    path = re.sub(r"%([huU%])", lambda match: {"h": home, "u": user, "U": uid, "%": "%"}[match[1]], spec)
     return Path(path if path.startswith("/") else os.path.join(home, path))
 
 
@@ -4235,7 +4282,7 @@ def remove_authorized_key(user, public_line):
     try:
         path = authorized_keys_path(user)
         entry = pwd.getpwnam(user)
-    except (OSError, KeyError):
+    except (OSError, KeyError, ValueError):
         return
     inside = under_home(path, entry)
     with (as_user(user) if inside else contextlib.nullcontext()):
@@ -4398,6 +4445,9 @@ def show_ssh_key(item):
                 os.close(descriptor)
     except (OSError, KeyError):
         print("Приватная часть этого ключа уже удалена с сервера (вход им выполнен или прошли сутки).")
+        return
+    if not re.fullmatch(r"[\x20-\x7e\n]+", private):
+        print("Файл ключа повреждён (в нём не только текст ключа), показывать его не буду.")
         return
     host, _ = ssh_session_endpoint()
     print_box("SSH-ключ создан", "\n".join([
@@ -4623,7 +4673,7 @@ def sshd_config_valid():
 
 def write_nopass_file(keyword):
     SSH_NOPASS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    SSH_NOPASS_FILE.write_text("# Создан fw-menu: вход только по ключам. Удаляется пунктом «Вернуть вход по паролю».\n"
+    SSH_NOPASS_FILE.write_text("# Создан fw-menu: вход только по ключам. Вернуть пароль: пункт «Вернуть вход по паролю» или удалить этот файл и выполнить systemctl reload ssh.\n"
                                f"PasswordAuthentication no\n{keyword} no\n", encoding="utf-8")
     os.chmod(SSH_NOPASS_FILE, 0o644)
 
@@ -5192,7 +5242,9 @@ def configure_api():
         print("Для ограничения доступа укажи хотя бы один адрес.")
         return
     networks = dict.fromkeys(parse_network(value) for value in values)
-    if set(ports) & {str(port) for port in ssh_ports()}:
+    session = ssh_session_sockets()
+    ssh_now = {str(port) for port in ssh_ports()} | ({str(session[0][1])} if session and session[0][1] else set())
+    if set(ports) & ssh_now:
         client = admin_address()
         if not client:
             print("Не удалось определить адрес, с которого ты подключён. Порт совпадает с SSH: "
@@ -5207,7 +5259,7 @@ def configure_api():
         return
 
     begin, end = "# BEGIN FW-MENU API", "# END FW-MENU API"
-    managed_block = re.compile(r"(?ms)^" + re.escape(begin) + r"\n.*?^" + re.escape(end) + r"(?:\n|$)")
+    managed_block = re.compile(r"(?ms)^" + re.escape(begin) + r"\n(?:(?!" + re.escape(begin) + r").)*?^" + re.escape(end) + r"(?:\n|$)")
     with (DIRECTORY / ".api.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         current = LOCAL_CONFIG.read_text(encoding="utf-8") if LOCAL_CONFIG.exists() else ""
@@ -5230,7 +5282,8 @@ def admin_address():
     # Адрес, с которого ты сейчас подключён по SSH ("" — определить не удалось: консоль хостера и т. п.).
     def valid(value):
         try:
-            return str(ipaddress.ip_address(value.strip("[]")))
+            address = ipaddress.ip_address(value.strip("[]"))
+            return str(getattr(address, "ipv4_mapped", None) or address)
         except ValueError:
             return ""
     client = valid(os.environ.get("SSH_CONNECTION", "").partition(" ")[0])
@@ -5277,6 +5330,19 @@ def admin_protection(address):
     ip = ipaddress.ip_address(address)
     if any(ip in network for network in trusted_networks() if network.version == ip.version):
         return "в доверенных"
+    names = set(trusted_names())
+    try:
+        cached = (DIRECTORY / "ddns-cache.txt").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        cached = []
+    for line in cached:
+        fields = line.split()
+        if len(fields) >= 2 and fields[0].lower() in names:
+            try:
+                if ipaddress.ip_address(fields[1]) == ip:
+                    return "в доверенных (DDNS-имя)"
+            except ValueError:
+                continue
     if any(ip in network for network in lan_allow_networks() if network.version == ip.version):
         return "в LAN_ALLOW"
     return ""
@@ -5393,7 +5459,7 @@ def configure_ssh_limit():
     if not confirm_yes("Сохранить настройку на этой ноде? Введи «да» или «нет»: "):
         print("Отменено, настройка не изменена.")
         return
-    managed_block = re.compile(r"(?ms)^" + re.escape(SSH_BEGIN) + r"\n.*?^" + re.escape(SSH_END) + r"(?:\n|$)")
+    managed_block = re.compile(r"(?ms)^" + re.escape(SSH_BEGIN) + r"\n(?:(?!" + re.escape(SSH_BEGIN) + r").)*?^" + re.escape(SSH_END) + r"(?:\n|$)")
     with (DIRECTORY / ".api.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         current = LOCAL_CONFIG.read_text(encoding="utf-8") if LOCAL_CONFIG.exists() else ""
@@ -5435,7 +5501,7 @@ def configure_blocklist_ssh():
     if not confirm_yes(("Выключить" if enabled else "Включить") + " блокировку адресов из blocklist.de на SSH? Введи «да» или «нет»: "):
         print("Отменено, настройка не изменена.")
         return
-    managed_block = re.compile(r"(?ms)^" + re.escape(BLOCKLIST_BEGIN) + r"\n.*?^" + re.escape(BLOCKLIST_END) + r"(?:\n|$)")
+    managed_block = re.compile(r"(?ms)^" + re.escape(BLOCKLIST_BEGIN) + r"\n(?:(?!" + re.escape(BLOCKLIST_BEGIN) + r").)*?^" + re.escape(BLOCKLIST_END) + r"(?:\n|$)")
     with (DIRECTORY / ".api.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         current = LOCAL_CONFIG.read_text(encoding="utf-8") if LOCAL_CONFIG.exists() else ""
@@ -5725,7 +5791,7 @@ def write_uninstall_restore(backup, installed_files, keep_guard, enabled_units, 
             lines.append(f"mkdir -p {shlex.quote(str(path.parent))}")
         lines.append(f'cp -p "$backup/{path.name}" {shlex.quote(str(path))}')
     lines.extend([
-        "systemctl daemon-reload",
+        "systemctl daemon-reload || true",
         'if [ -s "$backup/active.nft" ]; then',
         "  {",
         '    cat "$backup/active.nft"',
@@ -5780,7 +5846,7 @@ def uninstall():
         subprocess.run(["systemctl", "disable", "fw-early.service"], check=False, capture_output=True)
         # Разовые таймеры (цепочка blocklist, откат, повтор) пережили бы удаление и запустили бы уже несуществующие файлы.
         subprocess.run(["systemctl", "stop", "fw-blocklist-*.timer", "fw-rollback-*.timer", "fw-update-retry.timer",
-                        SSH_SWEEP_UNIT + ".timer"],
+                        SSH_SWEEP_UNIT + ".timer", SSH_NOPASS_UNIT + ".timer"],
                        check=False, capture_output=True)
         subprocess.run(["systemctl", "disable", "--now", "fw-update.timer", "fw-update.service"], check=True)
         fd = os.open(DIRECTORY, os.O_RDONLY | os.O_DIRECTORY)
@@ -5824,6 +5890,9 @@ def uninstall():
             print(f"Ручной откат: bash {restore}")
         return
     print("Установка удалена.")
+    if SSH_NOPASS_FILE.exists():
+        print(f"Внимание: вход только по ключам остаётся включённым ({SSH_NOPASS_FILE}). "
+              f"Чтобы вернуть вход по паролю: удалите этот файл и выполните systemctl reload ssh.")
     if (backup / "guard-installed").exists():
         print(f"Временная защита портов управления действует в {REINSTALL_GUARD}.")
     print(f"Резервная копия: {backup}\nОткат: bash {restore}")
@@ -5913,7 +5982,7 @@ def published_hash(version):
            else f"https://api.github.com/repos/{FW_REPO}/releases/tags/v{version}")
     try:
         body = json.loads(fetch_text(url, 300_000)).get("body") or ""
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, RecursionError):
         return None, "описание релиза на api.github.com не получено"
     found = {value.lower() for value in HASH_LINE.findall(str(body))}
     if len(found) > 1:
@@ -5950,7 +6019,7 @@ def load_releases():
 def print_release(release):
     print(f"\n{release['version']}")
     for item in release["items"]:
-        print(textwrap.fill(item, width=92, initial_indent="  • ", subsequent_indent="    "))
+        print(textwrap.fill(clean_text(item), width=92, initial_indent="  • ", subsequent_indent="    "))
 
 
 def show_versions():
@@ -5986,7 +6055,7 @@ def install_version(version):
     if expected is None:
         paint(33, f"Контрольная сумма версии {version} не опубликована ({reason}).")
         print(f"Скачанный файл: sha256 {actual}")
-        print("Установка без проверки доверяет только GitHub. Сверь хеш вручную на странице релиза "
+        print("Без проверки подлинность файла не подтверждена (он скачан с GitHub или зеркала jsDelivr). Сверь хеш вручную на странице релиза "
               f"https://github.com/{FW_REPO}/releases/tag/v{version}")
         if input("Установить без проверки? Введи «без проверки»: ").strip().casefold() != "без проверки":
             print("Отменено. Ничего не изменено.")
@@ -6055,7 +6124,7 @@ def rollback_remote():
     print(f"Установлена версия: {FW_VERSION}")
     for number, release in enumerate(choices, start=1):
         first = release["items"][0] if release["items"] else ""
-        print(f"{number}. {release['version']}  {first[:70]}")
+        print(f"{number}. {release['version']}  {clean_text(first)[:70]}")
     index = choose_number(len(choices))
     if index is None:
         return
@@ -6221,7 +6290,7 @@ def show_menu(title, entries, exit_label="Назад"):
                 else:
                     show_menu(label, action)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
-            print(f"Ошибка: {error}")
+            print(f"Ошибка: {clean_text(str(error))}")
 
 
 def main():
@@ -8100,8 +8169,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '9d5c165dc2b63a3ddd40fad43a501d6353cd13d537679fa1a16bd4fec8d8ebd6' "$stage/update-fw.sh" \
-    'fe9ca9d51f68a3610ab0158b322592279352f1016dba769257e898aee7e03f87' "$stage/fw-menu" \
+    '7330f4a6ab84ab9f34ff637a9ed82c42021560573f0e96c08a7a531b4a976ab7' "$stage/update-fw.sh" \
+    '6adeb9719a86e0033f33915e1b7a51319e807bdf2a6eb86adf2bc9ce9634a435' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1
@@ -8296,7 +8365,7 @@ case " $geo_ports " in
   *" 80 "*) echo 'Внимание: порт 80 под геофильтром сломает продление сертификата Let'\''s Encrypt.' ;;
 esac
 # SSH-порт и геофильтр (установка)
-ssh_found=$(timeout 5 sshd -T 2>/dev/null | awk '$1=="port" {print $2}')
+ssh_found=$(timeout 5 sshd -T 2>/dev/null | awk 'tolower($1)=="port" {print $2}')
 ssh_conn=${SSH_CONNECTION:-}
 ssh_conn=${ssh_conn##* }
 case "$ssh_conn" in ''|*[!0-9]*) ssh_conn='' ;; esac

@@ -156,6 +156,31 @@ class Status(unittest.TestCase):
         self.assertIn("Настройки", self.menu.BOX_HEADINGS)
 
 
+    def test_missing_service_is_not_reported_as_successful(self):
+        self.service = {"LoadState": "not-found", "UnitFileState": "", "Result": "success"}
+        text = self.status()
+        self.assertIn("Последнее обновление — нет данных", text)
+        self.assertNotIn("Последнее обновление — успешно", text)
+
+    def test_last_failed_run_is_not_hidden_by_a_fresh_boot(self):
+        self.menu.last_result = lambda: "error"  # после перезагрузки systemd говорит Result=success, а прошлый запуск упал
+        text = self.status()
+        self.assertIn("Последнее обновление — завершилось с ошибкой", text)
+
+    def test_status_reaches_the_summary_without_nft(self):
+        real = self.menu.subprocess.run
+
+        def run(command, **kwargs):
+            if command[0] == "nft":
+                raise FileNotFoundError(2, "No such file or directory", "nft")
+            return real(command, **kwargs)
+        with mock.patch.object(self.menu.subprocess, "run", run):
+            text = self.status()
+        self.assertIn("Не удалось выполнить nft", text)
+        self.assertIn("ИТОГ", text.splitlines()[0])
+        self.assertNotIn("ВСЁ В ПОРЯДКЕ", text)
+
+
 class BoxedLayout(Status):
     def test_summary_is_first_and_settings_become_a_section(self):
         text = self.status()

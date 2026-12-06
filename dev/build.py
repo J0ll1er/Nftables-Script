@@ -6393,6 +6393,196 @@ menu = replace_once(menu, r'''    sweep_ssh_keys()
     ensure_motd_notice()
 ''', "1.11.1 р3: зачистка при запуске меню без падения")
 
+# ---- установщик и мелочи (installer N1, N4, N5, N6, N7)
+# installer N1: тело управляемого блока не может содержать новый BEGIN, иначе испорченный END стирал бы соседние настройки.
+for _name, _label in (("HOOK_BEGIN", "HOOK_END"), ("begin", "end"), ("SSH_BEGIN", "SSH_END"), ("BLOCKLIST_BEGIN", "BLOCKLIST_END")):
+    menu = replace_once(menu, 're.escape(%s) + r"\\n.*?^" + re.escape(%s)' % (_name, _label),
+                        're.escape(%s) + r"\\n(?:(?!" + re.escape(%s) + r").)*?^" + re.escape(%s)' % (_name, _name, _label),
+                        "1.11.1 р3: граница блока " + _name)
+
+# installer N4: сбой daemon-reload не должен обрывать откат удаления (nft и enable выполняются в любом случае).
+menu = replace_once(menu, r'''    lines.extend([
+        "systemctl daemon-reload",
+        'if [ -s "$backup/active.nft" ]; then',''', r'''    lines.extend([
+        "systemctl daemon-reload || true",
+        'if [ -s "$backup/active.nft" ]; then',''', "1.11.1 р3: restore.sh без обрыва на daemon-reload")
+# installer N5: таймер возврата пароля после удаления запустил бы несуществующее меню; файл «только по ключам» остаётся осознанно.
+menu = replace_once(menu, r'''                        SSH_SWEEP_UNIT + ".timer"],
+                       check=False, capture_output=True)
+        subprocess.run(["systemctl", "disable", "--now", "fw-update.timer", "fw-update.service"], check=True)''',
+r'''                        SSH_SWEEP_UNIT + ".timer", SSH_NOPASS_UNIT + ".timer"],
+                       check=False, capture_output=True)
+        subprocess.run(["systemctl", "disable", "--now", "fw-update.timer", "fw-update.service"], check=True)''', "1.11.1 р3: удаление гасит таймер возврата пароля")
+menu = replace_once(menu, r'''    print("Установка удалена.")
+    if (backup / "guard-installed").exists():''', r'''    print("Установка удалена.")
+    if SSH_NOPASS_FILE.exists():
+        print(f"Внимание: вход только по ключам остаётся включённым ({SSH_NOPASS_FILE}). "
+              f"Чтобы вернуть вход по паролю: удалите этот файл и выполните systemctl reload ssh.")
+    if (backup / "guard-installed").exists():''', "1.11.1 р3: удаление сообщает про вход только по ключам")
+menu = replace_once(menu, r'''"# Создан fw-menu: вход только по ключам. Удаляется пунктом «Вернуть вход по паролю».\n"''',
+                    r'''"# Создан fw-menu: вход только по ключам. Вернуть пароль: пункт «Вернуть вход по паролю» или удалить этот файл и выполнить systemctl reload ssh.\n"''',
+                    "1.11.1 р3: подсказка в файле «только по ключам»")
+# installer N6: без опубликованного хеша файл мог прийти и с зеркала jsDelivr.
+menu = replace_once(menu, r'''        print("Установка без проверки доверяет только GitHub. Сверь хеш вручную на странице релиза "''',
+                    r'''        print("Без проверки подлинность файла не подтверждена (он скачан с GitHub или зеркала jsDelivr). Сверь хеш вручную на странице релиза "''',
+                    "1.11.1 р3: честный текст про источник")
+
+# ---- вывод и ввод: очистка чужих строк, предел размера, RecursionError (P3, P4, P5, P6, P7, P9, P10, U5, U6, F6)
+upd = replace_once(upd, '''note() {
+  echo "$1" >&2; logline "$1"
+  case "$1" in WARN:*) echo "${1#WARN: }" >> "$WARN_LOG" 2>/dev/null || true ;; esac
+}''', '''note() {
+  # Строка может содержать чужой текст (список, ответ API): режем длину и убираем управляющие символы, чтобы ESC не дошёл до терминала.
+  local msg=${1:0:500}
+  msg=$(printf '%s' "$msg" | tr -d '\\000-\\010\\013-\\037\\177' | tr '\\n' ' ')
+  echo "$msg" >&2; logline "$msg"
+  case "$msg" in WARN:*) echo "${msg#WARN: }" >> "$WARN_LOG" 2>/dev/null || true ;; esac
+}''', "1.11.1 р3: note без управляющих символов и длинных строк")
+upd = replace_once(upd, '''        address = ipaddress.ip_address(line)
+    except ValueError:
+        sys.exit("в списке не адрес: " + line[:40])''', '''        address = ipaddress.ip_address(line)
+    except ValueError:
+        sys.exit("в списке не адрес: " + repr(line[:40]))
+    if address.version == 6 and address.ipv4_mapped:
+        address = address.ipv4_mapped  # ::ffff:10.0.0.5 — это тот же частный адрес, фильтр должен его видеть''', "1.11.1 р3: blocklist, ::ffff: и вывод строки")
+menu = replace_once(menu, r'''            print(f"{name} — Unix-сокет {endpoint}")''', r'''            print(f"{name} — Unix-сокет {clean_text(endpoint)}")''', "1.11.1 р3: путь сокета без управляющих символов")
+menu = replace_once(menu, r'''не IP и не подсеть: {value[:60]}")''', r'''не IP и не подсеть: {clean_text(value)[:60]}")''', "1.11.1 р3: строка списка без управляющих символов")
+menu = replace_once(menu, r'''            print(f"Ошибка: {error}")''', r'''            print(f"Ошибка: {clean_text(str(error))}")''', "1.11.1 р3: сообщение об ошибке без управляющих символов")
+menu = replace_once(menu, r'''        print(textwrap.fill(item, width=92, initial_indent="  • ", subsequent_indent="    "))''',
+                    r'''        print(textwrap.fill(clean_text(item), width=92, initial_indent="  • ", subsequent_indent="    "))''', "1.11.1 р3: CHANGELOG без управляющих символов")
+menu = replace_once(menu, r'''        print(f"{number}. {release['version']}  {first[:70]}")''', r'''        print(f"{number}. {release['version']}  {clean_text(first)[:70]}")''', "1.11.1 р3: список версий без управляющих символов")
+menu = replace_once(menu, r'''             "--connect-timeout", "4", "--max-time", "15", url],''', r'''             "--connect-timeout", "4", "--max-time", "15", "--max-filesize", "20000000", url],''', "1.11.1 р3: предел размера списка")
+menu = replace_once(menu, r'''    except (OSError, ValueError, AttributeError):
+        return None, "описание релиза на api.github.com не получено"''', r'''    except (OSError, ValueError, AttributeError, RecursionError):
+        return None, "описание релиза на api.github.com не получено"''', "1.11.1 р3: RecursionError в описании релиза")
+menu = replace_once(menu, r'''    except (AttributeError, KeyError, TypeError, ValueError) as error:''', r'''    except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:''', "1.11.1 р3: RecursionError в ответе RIPEstat")
+menu = replace_once(menu, r'''    value = value.strip().rstrip("…")
+    return value.startswith("-----") or bool(re.fullmatch(r"[0-9A-Fa-f]{16,}", value)) \
+        or bool(re.fullmatch(r"[A-Za-z0-9+/=]{32,}", value))  # без «-» и «_»: длинные имена сетей через дефис настоящие''',
+r'''    value = value.strip().rstrip("…")
+    # Токен может стоять и после запятой, и с другими знаками вместо «-----» («=====BEGIN», «-- BEGIN TOKEN --»).
+    for part in (item.strip() for item in value.split(",")):
+        if (re.match(r"[^\w\s]{3,}", part) or re.search(r"\bBEGIN\s+\w*\s*TOKEN\b", part)
+                or re.fullmatch(r"[0-9A-Fa-f]{16,}", part)
+                or re.fullmatch(r"[A-Za-z0-9+/=]{32,}", part)):  # без «-» и «_»: длинные имена сетей через дефис настоящие
+            return True
+    return False''', "1.11.1 р3: junk_name по каждой части")
+menu = replace_once(menu, r'''    return name, fields.get("country", "")''', r'''    country = fields.get("country", "").strip()
+    return name, country if re.fullmatch(r"[A-Za-z]{2}", country) else ""''', "1.11.1 р3: страна только из двух букв (whois)")
+menu = replace_once(menu, r'''        return name, clean_text(str(data.get("country") or "")).strip()''', r'''        country = clean_text(str(data.get("country") or "")).strip()
+        return name, country if re.fullmatch(r"[A-Za-z]{2}", country) else ""''', "1.11.1 р3: страна только из двух букв (RDAP)")
+menu = replace_once(menu, r'''    host, _ = ssh_session_endpoint()
+    print_box("SSH-ключ создан", "\n".join([''', r'''    if not re.fullmatch(r"[\x20-\x7e\n]+", private):
+        print("Файл ключа повреждён (в нём не только текст ключа), показывать его не буду.")
+        return
+    host, _ = ssh_session_endpoint()
+    print_box("SSH-ключ создан", "\n".join([''', "1.11.1 р3: показываем только текст ключа")
+
+# ---- M2, M4, M5, M6, M7, M9, M12
+# M2: порты SSH из конфигурации, когда sshd -T не отвечает: все Port, без учёта регистра, с Include.
+menu = replace_once(menu, r'''    for line in read_lines(Path("/etc/ssh/sshd_config")):
+        match = re.match(r"\s*Port\s+(\d+)", line)
+        if match:
+            return [int(match[1])]
+    return [22]''', r'''    import glob
+    found, seen = set(), set()
+
+    def scan(path, depth=0):
+        if depth > 4 or str(path) in seen:
+            return
+        seen.add(str(path))
+        for line in read_lines(Path(path)):
+            match = re.match(r"\s*port\s+(\d+)\s*(?:#.*)?$", line, re.I)
+            if match:
+                found.add(int(match[1]))
+            include = re.match(r"\s*include\s+(.+)", line, re.I)
+            if include:
+                for pattern in include[1].split():
+                    for name in sorted(glob.glob(pattern if pattern.startswith("/") else "/etc/ssh/" + pattern)):
+                        scan(name, depth + 1)
+    scan("/etc/ssh/sshd_config")
+    return sorted(found) or [22]''', "1.11.1 р3: порты SSH из конфигурации")
+menu = replace_once(menu, r'''    if set(ports) & {str(port) for port in ssh_ports()}:
+        client = admin_address()''', r'''    session = ssh_session_sockets()
+    ssh_now = {str(port) for port in ssh_ports()} | ({str(session[0][1])} if session and session[0][1] else set())
+    if set(ports) & ssh_now:
+        client = admin_address()''', "1.11.1 р3: порт текущего SSH-сеанса тоже считается SSH")
+# M4: адрес вида ::ffff:a.b.c.d — это обычный IPv4.
+menu = replace_once(menu, r'''def ssh_session_sockets():
+''', r'''def unmap_address(text):
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return text
+    return str(getattr(address, "ipv4_mapped", None) or address)
+
+
+def ssh_session_sockets():
+''', "1.11.1 р3: unmap_address")
+menu = replace_once(menu, r'''        return host.strip("[]").partition("%")[0], int(port) if port.isdigit() else 0''',
+                    r'''        return unmap_address(host.strip("[]").partition("%")[0]), int(port) if port.isdigit() else 0''', "1.11.1 р3: ::ffff: в сокетах сеанса")
+menu = replace_once(menu, r'''            return str(ipaddress.ip_address(value.strip("[]")))''', r'''            address = ipaddress.ip_address(value.strip("[]"))
+            return str(getattr(address, "ipv4_mapped", None) or address)''', "1.11.1 р3: ::ffff: в адресе админа")
+# M5: «успешно» только если служба есть и последний запуск не кончился ошибкой.
+menu = replace_once(menu, r'''    last_update = "успешно" if result == "success" else "завершилось с ошибкой" if result else "нет данных"''',
+                    r'''    if service.get("LoadState") != "loaded":
+        result = None  # у отсутствующей службы systemd тоже отдаёт Result=success
+    elif result == "success" and last_result() == "error":
+        result = "failed"
+    last_update = "успешно" if result == "success" else "завершилось с ошибкой" if result else "нет данных"''', "1.11.1 р3: статус обновления")
+# M6: без nft статус доходит до итога.
+menu = replace_once(menu, r'''    table = subprocess.run(["nft", "-j", "list", "table", "inet", "fw"],
+                           text=True, capture_output=True, check=False)
+    if table.returncode:''', r'''    try:
+        table = subprocess.run(["nft", "-j", "list", "table", "inet", "fw"],
+                               text=True, errors="replace", capture_output=True, check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"Не удалось выполнить nft: {error}")
+        problems.append((31, "nft недоступен: загруженные правила проверить нельзя"))
+        return
+    if table.returncode:''', "1.11.1 р3: статус без nft")
+# M7: адрес из кэша DDNS у доверенного имени тоже считается доверенным.
+menu = replace_once(menu, r'''    if any(ip in network for network in trusted_networks() if network.version == ip.version):
+        return "в доверенных"''', r'''    if any(ip in network for network in trusted_networks() if network.version == ip.version):
+        return "в доверенных"
+    names = set(trusted_names())
+    try:
+        cached = (DIRECTORY / "ddns-cache.txt").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        cached = []
+    for line in cached:
+        fields = line.split()
+        if len(fields) >= 2 and fields[0].lower() in names:
+            try:
+                if ipaddress.ip_address(fields[1]) == ip:
+                    return "в доверенных (DDNS-имя)"
+            except ValueError:
+                continue''', "1.11.1 р3: DDNS в проверке адреса")
+# M9: «да» подтверждает только показанные сети; самые широкие идут первыми.
+menu = replace_once(menu, r'''                    if network not in approved}, key=lambda item: (item[0], str(item[1])))''',
+                    r'''                    if network not in approved}, key=lambda item: (-item[1].num_addresses, item[0], str(item[1])))''', "1.11.1 р3: широкие сети первыми")
+menu = replace_once(menu, r'''        print(f"  … и ещё {len(items) - 30}")''', r'''        print(f"  … и ещё {len(items) - 30} (они не подтверждаются этим ответом)")''', "1.11.1 р3: скрытые сети не подтверждаются, текст")
+menu = replace_once(menu, r'''                             for source, network in items])
+    print("Сохранено в wide-ok.txt. Эти сети теперь блокируются при каждом обновлении.")''', r'''                             for source, network in items[:30]])
+    print("Сохранено в wide-ok.txt. Эти сети теперь блокируются при каждом обновлении.")
+    if len(items) > 30:
+        print(f"Остальные сети ({len(items) - 30}) не подтверждены: спросим при следующей проверке.")''', "1.11.1 р3: подтверждаются только показанные сети")
+# M12: токен %U и значение none.
+menu = replace_once(menu, r'''    path = spec.replace("%h", home).replace("%u", user).replace("%%", "%")''', r'''    if spec.casefold() == "none":
+        raise ValueError("в sshd_config стоит AuthorizedKeysFile none: sshd не читает файл ключей, ключ добавить нельзя")
+    uid = str(pwd.getpwnam(user).pw_uid)
+    path = re.sub(r"%([huU%])", lambda match: {"h": home, "u": user, "U": uid, "%": "%"}[match[1]], spec)''', "1.11.1 р3: %U и none в AuthorizedKeysFile")
+menu = replace_once(menu, r'''    try:
+        path = authorized_keys_path(user)
+        entry = pwd.getpwnam(user)
+    except (OSError, KeyError):
+        return''', r'''    try:
+        path = authorized_keys_path(user)
+        entry = pwd.getpwnam(user)
+    except (OSError, KeyError, ValueError):
+        return''', "1.11.1 р3: remove без падения при none")
+
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):
@@ -6709,6 +6899,10 @@ new_text = replace_once(new_text, 'systemctl daemon-reload </dev/null\n\nif [ "$
     'fi\n'
     '"$MENU" --ensure-motd </dev/null >/dev/null 2>&1 || true   # уведомление о новой версии при входе по SSH\n\n'
     'if [ "$HOOK" = prerouting ]; then\n', "сторож: новая установка")
+
+# B10: установщик читал «port» из sshd -T без учёта регистра, как это уже делают меню и обновлятор.
+new_text = replace_once(new_text, """ssh_found=$(timeout 5 sshd -T 2>/dev/null | awk '$1=="port" {print $2}')""",
+                        """ssh_found=$(timeout 5 sshd -T 2>/dev/null | awk 'tolower($1)=="port" {print $2}')""", "1.11.1 р3: установщик, port без учёта регистра")
 
 new_hashes = {}
 for key, marker in (("update", "FW_UPDATER_FILE"), ("menu", "FW_MENU_FILE"), ("seed", "FW_SEED_FILE")):

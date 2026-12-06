@@ -114,6 +114,8 @@ def spy(title, entries, exit_label="Назад"):
 
 
 menu.show_menu = spy
+menu.ensure_motd_notice = lambda: None  # не трогать настоящий /etc/profile.d хоста
+menu.safe_sweep = lambda: None
 with redirect_stdout(io.StringIO()):
     menu.main()
 menu.show_menu = original_show

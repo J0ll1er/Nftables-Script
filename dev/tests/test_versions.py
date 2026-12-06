@@ -177,7 +177,7 @@ class Versions(unittest.TestCase):
         done, output, marker = self.install(answers=["без проверки"], publish=False)
         self.assertTrue(done)
         self.assertTrue(marker.is_file())
-        self.assertIn("без проверки", output)
+        self.assertIn("роверки подлинность файла не подтверждена", output)
 
     def test_release_without_hash_line_is_treated_as_unpublished(self):
         done, output, marker = self.install(body="Просто заметки, хеша нет", answers=[""])

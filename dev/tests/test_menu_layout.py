@@ -37,6 +37,8 @@ class Layout(unittest.TestCase):
             captured["entries"] = entries
             captured["exit"] = exit_label
         self.menu.show_menu = spy
+        self.menu.ensure_motd_notice = lambda: None  # не трогать настоящий /etc/profile.d хоста
+        self.menu.safe_sweep = lambda: None
         self.menu.os.geteuid = lambda: 0
         self.menu.sys.argv = ["fw-menu"]
         with contextlib.redirect_stdout(io.StringIO()):

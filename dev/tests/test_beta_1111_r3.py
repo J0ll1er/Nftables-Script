@@ -590,6 +590,232 @@ class SshKeyRobustness(unittest.TestCase):
         self.assertIn("MemoryError", self.keys()[0]["error"])
 
 
+class ManagedBlocks(Base):
+    """installer N1: испорченный END не должен стирать соседние настройки."""
+    BROKEN = ('# BEGIN FW-MENU HOOK\nHOOK=input\n# END FW-MENU HOOK  # поправил руками\nLAN_ALLOW="192.168.1.0/24"\nCONFIRM_TIMEOUT=120\n'
+              '# BEGIN FW-MENU API\nAPI_PORTS=\'2222\'\nAPI_ALLOW=\'203.0.113.7\'\n# END FW-MENU API\n'
+              '# BEGIN FW-MENU HOOK\nHOOK=input\n# END FW-MENU HOOK\n')
+
+    def test_broken_end_next_to_a_second_block_is_refused_and_nothing_is_lost(self):
+        self.menu.LOCAL_CONFIG.write_text(self.BROKEN, encoding="utf-8")
+        with self.assertRaises(ValueError) as caught:
+            self.menu.save_hook("prerouting")
+        self.assertIn("границы блока", str(caught.exception))
+        self.assertEqual(self.menu.LOCAL_CONFIG.read_text(encoding="utf-8"), self.BROKEN)
+
+    def test_a_normal_block_is_still_replaced_in_place(self):
+        self.menu.LOCAL_CONFIG.write_text('LAN_ALLOW="10.0.0.0/8"\n# BEGIN FW-MENU HOOK\nHOOK=input\n# END FW-MENU HOOK\n', encoding="utf-8")
+        self.menu.save_hook("prerouting")
+        text = self.menu.LOCAL_CONFIG.read_text(encoding="utf-8")
+        self.assertIn('LAN_ALLOW="10.0.0.0/8"', text)
+        self.assertIn("HOOK=prerouting", text)
+        self.assertEqual(text.count("BEGIN FW-MENU HOOK"), 1)
+
+    def test_all_four_block_patterns_forbid_a_nested_begin(self):
+        source = (ROOT / "build" / "fw-menu").read_text()
+        patterns = re.findall(r"managed_block = re\.compile\(.*", source)
+        self.assertEqual(len(patterns), 4)
+        for line in patterns:
+            self.assertIn("(?!", line, line)
+
+
+class InstallerAndUninstallTexts(unittest.TestCase):
+    def setUp(self):
+        self.source = (ROOT / "build" / "fw-menu").read_text()
+
+    def test_restore_script_does_not_stop_on_daemon_reload(self):
+        self.assertIn('"systemctl daemon-reload || true"', self.source)
+        self.assertNotIn('        "systemctl daemon-reload",\n        \'if [ -s "$backup/active.nft" ]', self.source)
+
+    def test_uninstall_stops_the_password_rollback_timer_and_mentions_keys_only(self):
+        self.assertIn('SSH_SWEEP_UNIT + ".timer", SSH_NOPASS_UNIT + ".timer"]', self.source)
+        self.assertIn("вход только по ключам остаётся включённым", self.source)
+
+    def test_unverified_install_text_is_truthful_about_the_source(self):
+        self.assertNotIn("доверяет только GitHub", self.source)
+        self.assertIn("jsDelivr", self.source[self.source.index("подлинность файла не подтверждена"):][:200])
+
+    def test_installer_reads_port_case_insensitively(self):
+        text = (ROOT.parent / "fw-install.sh").read_text()
+        self.assertNotIn("""awk '$1=="port" {print $2}'""", text)
+
+
+class TerminalSafety(Base):
+    ESC = "\x1b]0;PWNED\x07\x1b[2J"
+
+    def test_unix_socket_path_is_cleaned(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.menu.report_socket_roles(set(), {("nginx", "@x" + self.ESC)})
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertIn("nginx", out.getvalue())
+
+    def test_bad_source_line_is_cleaned(self):
+        with self.assertRaises(ValueError) as caught:
+            self.menu.source_networks("203.0.113.0/24\n" + self.ESC + "OK\n", {4: 8, 6: 16})
+        self.assertNotIn("\x1b", str(caught.exception))
+        self.assertNotIn("\x07", str(caught.exception))
+
+    def test_changelog_items_are_cleaned_when_printed(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.menu.print_release({"version": "9.9.9", "items": ["[исправление] " + self.ESC + "текст"]})
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertIn("текст", out.getvalue())
+
+    def test_private_key_with_escape_sequences_is_not_printed(self):
+        key = self.dir / "k.pem"
+        key.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n" + self.ESC + "\n-----END OPENSSH PRIVATE KEY-----\n")
+        self.menu.ssh_session_endpoint = lambda: ("", 0)
+        item = {"user": "root", "file": str(key), "pub": "", "fingerprint": "SHA256:x", "comment": "c", "id": "1"}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.menu.show_ssh_key(item)
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertIn("повреждён", out.getvalue())
+
+    def test_updater_note_strips_escape_sequences_and_long_lines(self):
+        text = (ROOT / "build" / "update-fw.sh").read_text()
+        body = re.search(r"^note\(\) \{.*?^\}\n", text, re.S | re.M).group()
+        script = body + 'logline() { :; }\nWARN_LOG=/dev/null\nnote "WARN: $(printf \'\\033]0;X\\007\\033[2Jпривет\')$(head -c 2000 /dev/zero | tr \'\\0\' Z)"\n'
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        self.assertNotIn("\x1b", result.stderr)
+        self.assertIn("привет", result.stderr)
+        self.assertLessEqual(len(result.stderr.strip()), 520)
+
+
+class Limits(Base):
+    def test_source_download_has_a_size_limit(self):
+        seen = []
+
+        def run(command, **kwargs):
+            seen.append(command)
+            return mock.Mock(returncode=0, stdout=b"203.0.113.0/24\n")
+        with mock.patch.object(self.menu.subprocess, "run", run):
+            self.menu.fetch_source("owner/repo@main/list.txt")
+        self.assertIn("--max-filesize", seen[0])
+
+    def test_deeply_nested_json_does_not_crash_the_release_check(self):
+        self.menu.fetch_text = lambda url, limit=0: "[" * 5000
+        self.assertEqual(self.menu.published_hash("9.9.9")[0], None)
+
+    def test_deeply_nested_ripestat_answer_is_a_normal_error(self):
+        result = mock.Mock(returncode=0, stdout="[" * 5000, stderr="")
+        with mock.patch.object(self.menu.subprocess, "run", return_value=result):
+            with self.assertRaises(ValueError):
+                self.menu.announced_prefixes("AS64500")
+
+
+class OwnerNames(Base):
+    def test_country_is_only_two_letters(self):
+        def record(country):
+            return json.dumps({"data": {"records": [[{"key": "netname", "value": "NET"}, {"key": "country", "value": country}]]}})
+        name, country = self.menu.parse_whois_owner(record("-----BEGIN TOKEN-----0583abcdef0583abcdef"))
+        self.assertEqual((name, country), ("NET", ""))
+        self.assertEqual(self.menu.parse_whois_owner(record("DE"))[1], "DE")
+
+    def test_junk_variants_are_caught(self):
+        for value in ("-----BEGIN TOKEN-----0583", "=====BEGIN TOKEN=====0583", "—————BEGIN TOKEN—————0583",
+                      "-- BEGIN TOKEN -- 0583abcdef0583abcdef", "Name,-----BEGIN TOKEN-----0583"):
+            self.assertTrue(self.menu.junk_name(value), value)
+        for value in ("Hetzner Online GmbH", "Cloud-Provider LLC, DE", "OVH SAS", "AS-EXAMPLE-NET"):
+            self.assertFalse(self.menu.junk_name(value), value)
+
+
+class AddressesAndSsh(Base):
+    def test_mapped_addresses_become_ipv4(self):
+        self.assertEqual(self.menu.unmap_address("::ffff:198.51.100.7"), "198.51.100.7")
+        self.assertEqual(self.menu.unmap_address("2001:db8::1"), "2001:db8::1")
+        self.assertEqual(self.menu.unmap_address("203.0.113.5"), "203.0.113.5")
+        self.assertEqual(self.menu.unmap_address("мусор"), "мусор")
+
+    def test_admin_address_from_a_dual_stack_socket_is_plain_ipv4(self):
+        with mock.patch.dict(os.environ, {"SSH_CONNECTION": "::ffff:198.51.100.7 50000 ::ffff:192.0.2.1 22"}):
+            self.assertEqual(self.menu.admin_address(), "198.51.100.7")
+
+    def test_ssh_ports_fall_back_to_every_port_without_regard_to_case(self):
+        files = {"/etc/ssh/sshd_config": ["Include /etc/ssh/sshd_config.d/*.conf", "Port 22", "port 2222  # второй"],
+                 "/etc/ssh/extra.conf": ["PORT 2022", "PasswordAuthentication no"]}
+        self.menu.probe_output = lambda *command, **kwargs: ""
+        self.menu.read_lines = lambda path: files.get(str(path), [])
+        with mock.patch("glob.glob", return_value=["/etc/ssh/extra.conf"]):
+            self.assertEqual(self.menu.ssh_ports(), [22, 2022, 2222])
+
+    def test_ssh_ports_default_to_22_when_nothing_is_found(self):
+        self.menu.probe_output = lambda *command, **kwargs: ""
+        self.menu.read_lines = lambda path: []
+        self.assertEqual(self.menu.ssh_ports(), [22])
+
+    def test_api_port_equal_to_the_ports_of_the_current_session_needs_the_admin_address(self):
+        answers = ["2222", "203.0.113.5", "да"]
+        self.menu.input = lambda prompt="": answers.pop(0)
+        self.menu.probe_output = lambda *command, **kwargs: ""
+        self.menu.read_lines = lambda path: []
+        with mock.patch.dict(os.environ, {"SSH_CONNECTION": "198.51.100.7 50000 192.0.2.1 2222"}), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError) as caught:
+            self.menu.configure_api()
+        self.assertIn("198.51.100.7", str(caught.exception))
+
+    def test_ddns_name_cache_counts_as_trusted(self):
+        (self.dir / "trusted.txt").write_text("home.example.com\n")
+        (self.dir / "ddns-cache.txt").write_text("home.example.com 198.51.100.7 1700000000\nother.example.com 198.51.100.8 1700000000\n")
+        self.menu.TRUSTED = self.dir / "trusted.txt"
+        self.menu.lan_allow_networks = lambda: []
+        self.assertIn("DDNS", self.menu.admin_protection("198.51.100.7"))
+        self.assertEqual(self.menu.admin_protection("198.51.100.8"), "")
+
+    def test_authorized_keys_path_tokens(self):
+        self.menu.probe_output = lambda *command, **kwargs: "authorizedkeysfile /etc/ssh/keys/%U/%u/%h/%%x\n"
+        path = self.menu.authorized_keys_path("root")
+        self.assertEqual(str(path), "/etc/ssh/keys/0/root/" + os.path.expanduser("~root").strip("/") + "/%x")
+        self.menu.probe_output = lambda *command, **kwargs: "authorizedkeysfile none\n"
+        with self.assertRaises(ValueError):
+            self.menu.authorized_keys_path("root")
+        self.menu.remove_authorized_key("root", "ssh-ed25519 AAAA c")  # none не роняет зачистку
+
+
+class WideNetworksAreApprovedOnlyIfShown(Base):
+    def test_only_the_shown_networks_are_approved_and_the_widest_come_first(self):
+        import ipaddress
+        self.menu.WIDE_PENDING = self.dir / "wide-pending.txt"
+        self.menu.WIDE_OK = self.dir / "wide-ok.txt"
+        rows = [f"skip\t{n}.0.0.0/8" for n in range(1, 31)] + ["skip\t::/1", "skip\t8000::/1"]
+        self.menu.WIDE_PENDING.write_text("\n".join(rows) + "\n")
+        self.menu.input = lambda prompt="": "да"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.menu.ask_wide_networks()
+        approved = self.menu.WIDE_OK.read_text()
+        self.assertIn("::/1", approved)
+        self.assertIn("8000::/1", approved)
+        self.assertEqual(len([line for line in approved.splitlines() if line.strip()]), 30)
+        self.assertIn("не подтверждены", out.getvalue())
+
+
+class BlocklistFilters(unittest.TestCase):
+    def run_list(self, name, content):
+        env = {**os.environ, "TEST_CONF_APPEND": "BLOCKLIST_SSH=1\nSSH_PORTS=22", "SCEN_BL_CONTENT": content}
+        result = subprocess.run(["bash", str(ROOT / "tests/run_updater.sh"), name, "--dry"], cwd=ROOT, env=env,
+                                text=True, capture_output=True)
+        snapshot = ROOT / "t" / name / "nft_snapshot"
+        return result.stdout + result.stderr, snapshot.read_text() if snapshot.exists() else ""
+
+    def test_mapped_private_addresses_do_not_reach_the_set(self):
+        text, rules = self.run_list("bl_mapped", "::ffff:10.0.0.5\n::ffff:192.168.1.10\n::ffff:127.0.0.1\n198.51.100.7\n")
+        block = re.search(r"set bl4 \{.*?\}", rules, re.S).group()
+        self.assertIn("198.51.100.7", block)
+        for private in ("10.0.0.5", "192.168.1.10", "127.0.0.1"):
+            self.assertNotIn(private, block)
+
+    def test_a_bad_line_is_printed_safely(self):
+        text, _ = self.run_list("bl_escape", "198.51.100.7\n\x1b]0;PWNED\x07\x1b[2JFAKE\n")
+        self.assertNotIn("\x1b", text)
+
+
+class ScanAddressesMatchTheServiceNet(unittest.TestCase):
+    pass
+
+
 class ServiceNetworks(unittest.TestCase):
     def test_loopback_link_local_and_multicast_are_dropped(self):
         result, out = normalize(["10.0.0.0/8", "fe80::/10", "169.254.1.0/24", "224.0.0.0/4", "::1", "127.0.0.1",

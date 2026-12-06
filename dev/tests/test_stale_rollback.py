@@ -83,7 +83,7 @@ class StaleRollback(unittest.TestCase):
         source = (ROOT / "build" / "fw-menu").read_text(encoding="utf-8")
         body = source[source.index("def apply_rules"):source.index("def remove_rules")]
         clear = body.index("clear_stale_rollbacks()")
-        mkdir = body.index("state.mkdir(")
+        mkdir = body.index("staging.mkdir(")
         self.assertLess(clear, mkdir)
         # Не вышло разобрать старое: замок отпускается и применение не начинается.
         self.assertRegex(body, re.compile(r"if not clear_stale_rollbacks\(\):\n(?:[^\n]*\n){1,3}?\s+return\n"))

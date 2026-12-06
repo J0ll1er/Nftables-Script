@@ -519,6 +519,8 @@ class RollbackTwice(Base):
         self.token = "b" * 32
         self.state = self.dir / (".rollback-" + self.token)
         self.state.mkdir()
+        (self.state / "settings").mkdir()  # настоящий каталог отката всегда содержит копию настроек
+        (self.state / "settings" / ".complete").write_text("1\n")
         if snapshots:
             (self.state / "fw.nft").write_text("OLD")
             (self.state / "geo.count").write_text("7")

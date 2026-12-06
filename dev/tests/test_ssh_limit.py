@@ -27,6 +27,11 @@ class SshLimit(unittest.TestCase):
         self.assertNotIn("ssh-rate", rules)
         self.assertNotIn("sr4", rules)
 
+    def test_leading_zero_is_decimal(self):
+        text, rules = self.run_case("ssh_08", "SSH_RATE_LIMIT=08\nSSH_PORTS=22")
+        self.assertIn("over 8/minute", rules)
+        self.assertIn("SSH: не больше 8 новых подключений", text)
+
     def test_stats_sets_exist_only_with_the_limit(self):
         _, off = self.run_case("ssh_off", "")
         self.assertNotIn("set sr4", off)
@@ -34,12 +39,17 @@ class SshLimit(unittest.TestCase):
         self.assertIn("set sr4 { type ipv4_addr . inet_service; size 65536; flags dynamic,timeout; timeout 7d; counter;", on)
         self.assertIn("set sr6 { type ipv6_addr . inet_service;", on)
 
-    def test_exceeding_addresses_are_recorded_after_the_meter_before_the_drop(self):
+    def test_exceeding_addresses_are_recorded_by_a_separate_rule_before_the_drop(self):
         _, rules = self.run_case("ssh_on", "SSH_RATE_LIMIT=20\nSSH_PORTS=22")
-        four = next(line for line in rules.splitlines() if "meter ssh4" in line)
-        six = next(line for line in rules.splitlines() if "meter ssh6" in line)
-        self.assertRegex(four, r"packets \} add @sr4 \{ ip saddr \. tcp dport \} counter drop comment \"ssh-rate\"")
-        self.assertRegex(six, r"packets \} add @sr6 \{ ip6 saddr \. tcp dport \} counter drop comment \"ssh-rate\"")
+        lines = rules.splitlines()
+        for tag, family in (("4", "ip saddr"), ("6", "ip6 saddr")):
+            stat = next(line for line in lines if f"meter ssh{tag}s " in line)
+            drop = next(line for line in lines if f"meter ssh{tag} " in line)
+            self.assertRegex(stat, rf"packets }} add @sr{tag} {{ {family} \. tcp dport }} comment \"ssh-rate-stat\"$")
+            self.assertNotIn("drop", stat)
+            self.assertRegex(drop, r"packets \} counter drop comment \"ssh-rate\"$")
+            self.assertNotIn("@sr", drop)
+            self.assertLess(lines.index(stat), lines.index(drop))
 
     def test_rules_for_given_ports_and_rate(self):
         text, rules = self.run_case("ssh_on", 'SSH_RATE_LIMIT=20\nSSH_PORTS="22 11022"')

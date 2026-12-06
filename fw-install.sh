@@ -151,7 +151,7 @@ TMP=
 on_exit() {
   local rc=$?
   [ -z "${TMP:-}" ] || rm -rf "$TMP"
-  rm -f "$WARN_LOG"
+  [ "$WARN_LOG" = /dev/null ] || rm -f "$WARN_LOG"
   if [ "$rc" -ne 0 ] && [ "$RESULT_SET" = 0 ] && [ "$DRY" = 0 ] && [ "$MODE" != watchdog ]; then
     printf '%s\n' error > "$DIR/last-result" 2>/dev/null || true
     logline "ERR: обновление неожиданно остановилось (код $rc)"
@@ -208,6 +208,11 @@ if [ "$PENDING" = 0 ] && [ "$DRY" = 0 ] && [ "$BL_ONLY" = 0 ]; then
     done
     [ -n "$rollback_state" ] || break
     token=${rollback_state##*/.rollback-}
+    if { exec 7>"$DIR/.apply.lock"; } 2>/dev/null && ! flock -n -x 7; then
+      exec 7>&-
+      break   # меню ждёт подтверждения: дальше сработает «ручное применение ещё не подтверждено»
+    fi
+    { exec 7>&-; } 2>/dev/null || true
     note "WARN: найдено неподтверждённое применение, откатываю"
     flock -u 9 || fail_keep "не удалось освободить блокировку обновления"
     /usr/local/sbin/fw-menu --rollback "$token" || fail_keep "не удалось откатить применение"
@@ -247,6 +252,7 @@ HOOK="${HOOK:-input}"
 ZKEEN_MIRRORS="${ZKEEN_MIRRORS-https://raw.githubusercontent.com/jameszeroX/zkeen-ip/master/release/zkeenip.dat https://cdn.jsdelivr.net/gh/jameszeroX/zkeen-ip@master/release/zkeenip.dat https://fastly.jsdelivr.net/gh/jameszeroX/zkeen-ip@master/release/zkeenip.dat}"
 [ "$HOOK" = input ] || [ "$HOOK" = prerouting ] || fail_keep "HOOK должен быть input или prerouting"
 [[ "$SSH_RATE_LIMIT" =~ ^[0-9]{1,4}$ ]] || fail_keep "SSH_RATE_LIMIT: число новых подключений в минуту (0 — выключено)"
+SSH_RATE_LIMIT=$((10#$SSH_RATE_LIMIT))
 [[ "$BLOCKLIST_SSH" =~ ^[01]$ ]] || fail_keep "BLOCKLIST_SSH: 1 (включено) или 0 (выключено)"
 for ssh_port in $SSH_PORTS; do
   [[ "$ssh_port" =~ ^[0-9]{1,5}$ ]] && [ "$ssh_port" -ge 1 ] && [ "$ssh_port" -le 65535 ] \
@@ -372,6 +378,9 @@ source, destination = map(Path, sys.argv[1:3])
 minimum = {4: int(sys.argv[3]), 6: int(sys.argv[4])}
 by_version = {4: [], 6: []}
 approved = set()
+service_nets = [ipaddress.ip_network(item) for item in
+                ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "::/128", "::1/128", "fe80::/10", "ff00::/8")]
+service_dropped = 0
 okfile = os.environ.get("FW_WIDE_OK")
 report_path = os.environ.get("FW_WIDE_REPORT")
 label = os.environ.get("FW_WIDE_LABEL", "")
@@ -393,6 +402,9 @@ try:
         if not value:
             continue
         network = ipaddress.ip_network(value)
+        if any(network.version == item.version and network.subnet_of(item) for item in service_nets):
+            service_dropped += 1
+            continue
         if network.prefixlen < minimum[network.version] and network not in approved:
             if not report_path:
                 raise ValueError(f"слишком широкая сеть {network} (порог /{minimum[network.version]})")
@@ -406,6 +418,8 @@ try:
                 raise ValueError("scanner list covers an entire IP family")
             lines.append(str(network.network_address) if network.prefixlen == network.max_prefixlen else str(network))
     destination.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+    if service_dropped:
+        print(f"INFO: из списка убрано служебных сетей (loopback, link-local, multicast): {service_dropped}", file=sys.stderr)
     if skipped and report_path:
         with open(report_path, "a", encoding="utf-8") as report_file:
             for item in skipped:
@@ -1161,23 +1175,23 @@ emit_rules() {
   echo "    ip6 saddr @sc6 counter drop comment \"scanners\""
   if [ "$BL_RULES" = 1 ]; then
     # Только порты SSH. Запись в набор статистики стоит до drop и считает пару «адрес + порт».
-    BL_ADD4=""; BL_ADD6=""
     if [ "$STATS" = 1 ]; then
-      BL_ADD4=" add @bs4 { ip saddr . tcp dport }"; BL_ADD6=" add @bs6 { ip6 saddr . tcp dport }"
+      echo "    tcp dport $BL_PORTS ip saddr @bl4 add @bs4 { ip saddr . tcp dport }"
+      echo "    tcp dport $BL_PORTS ip6 saddr @bl6 add @bs6 { ip6 saddr . tcp dport }"
     fi
-    echo "    tcp dport $BL_PORTS ip saddr @bl4$BL_ADD4 counter drop comment \"blocklist-ssh\""
-    echo "    tcp dport $BL_PORTS ip6 saddr @bl6$BL_ADD6 counter drop comment \"blocklist-ssh\""
+    echo "    tcp dport $BL_PORTS ip saddr @bl4 counter drop comment \"blocklist-ssh\""
+    echo "    tcp dport $BL_PORTS ip6 saddr @bl6 counter drop comment \"blocklist-ssh\""
   fi
   if [ "$SSH_RULES" = 1 ]; then
     # Отбрасывается только избыток: больше SSH_RATE_LIMIT новых подключений в минуту с одного адреса
     # (для IPv6 считается вся сеть /64). Через минуту доступ возвращается сам.
     # Запись в набор статистики стоит после meter, поэтому выполняется только для превысивших лимит.
-    SSH_ADD4=""; SSH_ADD6=""
     if [ "$STATS" = 1 ]; then
-      SSH_ADD4=" add @sr4 { ip saddr . tcp dport }"; SSH_ADD6=" add @sr6 { ip6 saddr . tcp dport }"
+      echo "    tcp dport $SP ct state new meter ssh4s { ip saddr timeout 5m limit rate over $SSH_RATE_LIMIT/minute burst $SSH_BURST packets } add @sr4 { ip saddr . tcp dport } comment \"ssh-rate-stat\""
+      echo "    tcp dport $SP ct state new meter ssh6s { ip6 saddr & ffff:ffff:ffff:ffff:: timeout 5m limit rate over $SSH_RATE_LIMIT/minute burst $SSH_BURST packets } add @sr6 { ip6 saddr . tcp dport } comment \"ssh-rate-stat\""
     fi
-    echo "    tcp dport $SP ct state new meter ssh4 { ip saddr timeout 5m limit rate over $SSH_RATE_LIMIT/minute burst $SSH_BURST packets }$SSH_ADD4 counter drop comment \"ssh-rate\""
-    echo "    tcp dport $SP ct state new meter ssh6 { ip6 saddr & ffff:ffff:ffff:ffff:: timeout 5m limit rate over $SSH_RATE_LIMIT/minute burst $SSH_BURST packets }$SSH_ADD6 counter drop comment \"ssh-rate\""
+    echo "    tcp dport $SP ct state new meter ssh4 { ip saddr timeout 5m limit rate over $SSH_RATE_LIMIT/minute burst $SSH_BURST packets } counter drop comment \"ssh-rate\""
+    echo "    tcp dport $SP ct state new meter ssh6 { ip6 saddr & ffff:ffff:ffff:ffff:: timeout 5m limit rate over $SSH_RATE_LIMIT/minute burst $SSH_BURST packets } counter drop comment \"ssh-rate\""
   fi
   if [ "$STATS" = 1 ]; then
     echo "    meta l4proto { tcp, udp } th dport $P ip saddr != @ru4 add @sn4 { ip saddr . th dport }"
@@ -1837,7 +1851,7 @@ def run(*command):
 
 def probe_output(*command, timeout=4, on_timeout=""):
     try:
-        result = subprocess.run(command, text=True, capture_output=True, timeout=timeout, check=False)
+        result = subprocess.run(command, text=True, errors="replace", capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return on_timeout
     except OSError:
@@ -3526,6 +3540,18 @@ def save_confirmed_settings():
         shutil.rmtree(previous)
 
 
+def drop_state(state):
+    """Убирает каталог отката: переименование атомарно, а удаление уже не похоже на каталог отката."""
+    import time
+    gone = state.with_name(f".fw-gone-{time.time_ns()}")
+    try:
+        os.rename(state, gone)
+    except OSError:
+        shutil.rmtree(state, ignore_errors=True)
+        return
+    shutil.rmtree(gone, ignore_errors=True)
+
+
 def rollback_rules(token, locked=False):
     state = DIRECTORY / (".rollback-" + token)
     if not state.is_dir():
@@ -3537,11 +3563,15 @@ def rollback_rules(token, locked=False):
             fcntl.flock(fd, fcntl.LOCK_EX)
         if not state.is_dir():
             return
+        if not any(state.iterdir()):
+            drop_state(state)
+            print("Каталог отката пуст (применение оборвалось в самом начале): правила и снимок не тронуты.")
+            return
         if (state / ".incomplete").exists():
             # Применение оборвалось до снимка правил: в nft и в fw.nft ничего не менялось, их не трогаем.
             settings = state / "settings"
             changed = restore_settings(settings) if (settings / ".complete").is_file() else []
-            shutil.rmtree(state)
+            drop_state(state)
             print("Применение не дошло до смены правил: правила и снимок не тронуты.")
             if changed:
                 print("Возвращены настройки: " + ", ".join(changed))
@@ -3567,7 +3597,7 @@ def rollback_rules(token, locked=False):
         changed = restore_settings(settings_source)
         (DIRECTORY / "fw.nft.pending").unlink(missing_ok=True)
         (DIRECTORY / "geo.count.pending").unlink(missing_ok=True)
-        shutil.rmtree(state)
+        drop_state(state)
         print("Правила и снимок восстановлены.")
         if changed:
             print("Возвращены настройки: " + ", ".join(changed))
@@ -3578,6 +3608,8 @@ def rollback_rules(token, locked=False):
 
 def clear_stale_rollbacks():
     """Откатывает незавершённые прошлые применения. False — что-то осталось, начинать новое нельзя."""
+    for leftover in [*DIRECTORY.glob(".fw-gone-*"), *DIRECTORY.glob(".fw-staging-*")]:
+        shutil.rmtree(leftover, ignore_errors=True)  # хвосты прерванных удалений и подготовки: на правила не влияют
     names = [item for item in DIRECTORY.glob(".rollback-*")
              if item.is_dir() and re.fullmatch(r"[0-9a-f]{32}", item.name[len(".rollback-"):])]
     # Сначала самое новое: самое старое хранит состояние до всех незавершённых применений и откатывается последним.
@@ -3599,8 +3631,8 @@ def confirm_timeout():
     script = ('source "$1/fw.conf"; [ -f "$1/local.conf" ] && source "$1/local.conf"; '
               'printf "%s" "${CONFIRM_TIMEOUT:-60}"')
     value = probe_output("bash", "-c", script, "fw-menu", str(DIRECTORY)).strip()
-    if not value.isdigit() or int(value) < 1:
-        raise ValueError("CONFIRM_TIMEOUT должен быть положительным числом секунд")
+    if not (value.isascii() and value.isdigit()) or not 1 <= int(value) <= 3600:
+        raise ValueError("CONFIRM_TIMEOUT должен быть числом секунд от 1 до 3600")
     return int(value)
 
 
@@ -3647,7 +3679,7 @@ def ask_yes_within(prompt, again, timeout):
     # Читаем напрямую из дескриптора: если ввод пришёл пачкой (вставка, лишний Enter), буфер Python не прячет оставшиеся строки от select.
     fd = sys.stdin.fileno()
     pending = b""
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + min(timeout, 86400)  # select() не принимает огромные сроки
     print(prompt, end="", flush=True)
     while True:
         while b"\n" not in pending:
@@ -3949,6 +3981,28 @@ SSH_KEY_TTL = 24 * 3600
 SSH_SWEEP_UNIT = "fw-ssh-key-sweep"
 
 
+def log_menu_error(message):
+    # Строка в журнал ошибок: управляющие символы убираем (имя файла может прийти от пользователя).
+    import time
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(message))[:300]
+    old = os.umask(0o077)
+    try:
+        with ERROR_LOG.open("a", encoding="utf-8", errors="replace") as handle:
+            handle.write(f"{time.strftime('%F %T')} menu ERR: {text}\n")
+    except OSError:
+        pass
+    finally:
+        os.umask(old)
+
+
+def safe_sweep():
+    # Зачистка при запуске меню и по таймеру не должна ронять запуск.
+    try:
+        sweep_ssh_keys()
+    except Exception as error:
+        log_menu_error(f"зачистка SSH-ключей: {type(error).__name__}: {error}")
+
+
 @contextlib.contextmanager
 def ssh_keys_locked():
     with (DIRECTORY / ".sshkey.lock").open("a") as lock:
@@ -3964,8 +4018,9 @@ def clean_ssh_item(entry):
             item[key] = ""
     if not isinstance(item.get("user"), str) or not item["user"]:
         item["user"] = "root"
+    import math
     for key in ("created", "used"):
-        if isinstance(item.get(key), bool) or not isinstance(item.get(key), (int, float)):
+        if isinstance(item.get(key), bool) or not isinstance(item.get(key), (int, float)) or not math.isfinite(item[key]):
             item.pop(key, None)
     return item
 
@@ -4119,6 +4174,24 @@ def user_files(user, path):
     return as_user(user) if under_home(path, pwd.getpwnam(user)) else contextlib.nullcontext()
 
 
+SSH_FILE_LIMIT = 1024 * 1024
+
+
+def read_key_file(descriptor, path):
+    """Читает уже открытый файл целиком: только обычный файл и не больше SSH_FILE_LIMIT (FIFO и /dev/zero отвергаются)."""
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        raise PermissionError(f"{path}: это не обычный файл, ключ не изменён")
+    chunks, total = [], 0
+    while True:
+        chunk = os.read(descriptor, 65536)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > SSH_FILE_LIMIT:
+            raise PermissionError(f"{path}: файл больше 1 МиБ, ключ не изменён")
+        chunks.append(chunk)
+
+
 def add_authorized_key(user, public_line):
     import errno
     import pwd
@@ -4126,6 +4199,7 @@ def add_authorized_key(user, public_line):
     entry = pwd.getpwnam(user)
     blob = public_key_blob(public_line)
     inside = under_home(path, entry)
+    nofollow = 0 if inside else os.O_NOFOLLOW
     with (as_user(user) if inside else contextlib.nullcontext()):
         if not path.parent.exists():
             # Вне дома каталог остаётся у root: отданный пользователю, он позволил бы подложить ссылку на чужой файл.
@@ -4137,47 +4211,62 @@ def add_authorized_key(user, public_line):
             created = True
         except FileExistsError:
             try:
-                descriptor = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
+                descriptor = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NONBLOCK | nofollow)
             except OSError as error:
                 if error.errno == errno.ELOOP:
                     raise PermissionError(f"{path} подменён ссылкой, ключ не добавлен") from None
                 raise
-        with os.fdopen(descriptor, "r+", encoding="utf-8") as handle:
+        try:
             if created:
-                os.fchmod(handle.fileno(), 0o600 if inside else 0o644)  # sshd читает файл от имени пользователя
-            handle.seek(0)
-            current = handle.read()
+                os.fchmod(descriptor, 0o600 if inside else 0o644)  # sshd читает файл от имени пользователя
+            current = read_key_file(descriptor, path).decode("utf-8", "replace")
             if any(public_key_blob(line) == blob for line in current.splitlines()):
                 return path
-            if current and not current.endswith("\n"):
-                handle.write("\n")
-            handle.write(public_line.strip() + "\n")
+            addition = ("\n" if current and not current.endswith("\n") else "") + public_line.strip() + "\n"
+            os.write(descriptor, addition.encode("utf-8"))
+        finally:
+            os.close(descriptor)
     return path
 
 
 def remove_authorized_key(user, public_line):
     import errno
+    import pwd
     try:
         path = authorized_keys_path(user)
-        context = user_files(user, path)
+        entry = pwd.getpwnam(user)
     except (OSError, KeyError):
         return
-    with context:
+    inside = under_home(path, entry)
+    with (as_user(user) if inside else contextlib.nullcontext()):
         try:
-            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-        except OSError:
-            return
-        blob = public_key_blob(public_line)
-        kept = [line for line in lines if public_key_blob(line) != blob]
-        if len(kept) != len(lines):
-            try:
-                descriptor = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)  # на месте: владелец и права не меняются
-            except OSError as error:
-                if error.errno == errno.ELOOP:
-                    raise PermissionError(f"{path} подменён ссылкой, файл не изменён") from None
-                raise
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                handle.write("".join(kept))
+            descriptor = os.open(path, os.O_RDWR | os.O_NONBLOCK | (0 if inside else os.O_NOFOLLOW))
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise PermissionError(f"{path} подменён ссылкой, файл не изменён") from None
+            if error.errno in (errno.ENOENT, errno.ENOTDIR):
+                return
+            raise
+        try:
+            blob = public_key_blob(public_line)
+            lines = read_key_file(descriptor, path).splitlines(keepends=True)
+            kept = [line for line in lines if public_key_blob(line.decode("utf-8", "replace")) != blob]
+            if len(kept) != len(lines):
+                os.lseek(descriptor, 0, os.SEEK_SET)  # на месте и по тому же дескриптору: владелец и права не меняются
+                os.ftruncate(descriptor, 0)
+                os.write(descriptor, b"".join(kept))
+        finally:
+            os.close(descriptor)
+
+
+def unlink_key_file(path):
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        if path.parent.name != ".fw-key":
+            raise
+        os.chmod(path.parent, 0o700)  # каталог закрыл сам пользователь: открываем обратно, чтобы убрать ключ
+        path.unlink(missing_ok=True)
 
 
 def wipe_ssh_private(item):
@@ -4195,13 +4284,13 @@ def wipe_ssh_private(item):
         except OSError as error:
             descriptor = None
             if error.errno != errno.EISDIR:
-                path.unlink(missing_ok=True)  # подложенная ссылка или недоступный файл: убираем сам путь, а не то, куда он ведёт
+                unlink_key_file(path)  # подложенная ссылка или недоступный файл: убираем сам путь, а не то, куда он ведёт
         if descriptor is not None:
             regular = False
             try:
                 info = os.fstat(descriptor)
                 regular = stat.S_ISREG(info.st_mode)
-                if regular:  # перед удалением затираем содержимое: проверка и запись идут по одному дескриптору
+                if regular and info.st_size <= SSH_FILE_LIMIT:  # настоящий ключ — килобайты; огромный файл не затираем целиком
                     os.write(descriptor, os.urandom(info.st_size))
                     os.fsync(descriptor)
             except OSError:
@@ -4209,7 +4298,7 @@ def wipe_ssh_private(item):
             finally:
                 os.close(descriptor)
             if regular:
-                path.unlink(missing_ok=True)
+                unlink_key_file(path)
         with contextlib.suppress(OSError):
             path.parent.rmdir()
 
@@ -4241,11 +4330,13 @@ def schedule_ssh_sweep():
 
 def drop_pending_ssh_keys():
     # После удаления скрипта зачистка по таймеру уже не сработает: неиспользованные ключи убираем сразу.
+    with contextlib.suppress(Exception):
+        sweep_ssh_keys()  # ключ, которым уже вошли, получает «used», и его строку в authorized_keys не трогаем
     for item in load_ssh_keys():
         if item.get("state") == "pending":
-            with contextlib.suppress(OSError, ValueError, KeyError):
+            with contextlib.suppress(Exception):
                 wipe_ssh_private(item)
-            with contextlib.suppress(OSError, ValueError, KeyError):
+            with contextlib.suppress(Exception):
                 remove_authorized_key(item.get("user", "root"), item.get("pub", ""))
 
 
@@ -4259,15 +4350,26 @@ def sweep_ssh_keys():
         items, kept, changed = load_ssh_keys(), [], False
         for item in items:
             if item.get("state") == "pending":
-                if ssh_key_used(item.get("fingerprint", ""), item.get("created", now)):
-                    wipe_ssh_private(item)
-                    item["state"], item["used"] = "used", now
-                    changed = True
-                elif now - item.get("created", now) > SSH_KEY_TTL:
-                    wipe_ssh_private(item)
-                    remove_authorized_key(item.get("user", "root"), item.get("pub", ""))
-                    changed = True
-                    continue
+                try:
+                    if "created" not in item:  # без отметки времени срок не отсчитывается: начинаем с сегодняшнего дня
+                        item["created"] = now
+                        changed = True
+                    if ssh_key_used(item.get("fingerprint", ""), item["created"]):
+                        wipe_ssh_private(item)
+                        item["state"], item["used"] = "used", now
+                        item.pop("error", None)
+                        changed = True
+                    elif now - item["created"] > SSH_KEY_TTL:
+                        wipe_ssh_private(item)
+                        remove_authorized_key(item.get("user", "root"), item.get("pub", ""))
+                        changed = True
+                        continue
+                except Exception as error:  # один сбойный ключ не должен останавливать остальных и запуск меню
+                    text = f"{type(error).__name__}: {error}"
+                    if item.get("error") != text:  # в журнал один раз, а не каждые две минуты
+                        item["error"] = text
+                        changed = True
+                        log_menu_error(f"SSH-ключ {item.get('comment', '')}: {text}")
             kept.append(item)
         if changed:
             save_ssh_keys(kept)
@@ -4289,7 +4391,11 @@ def show_ssh_key(item):
     try:
         path = Path(item["file"])
         with user_files(item.get("user", "root"), path):
-            private = path.read_text(encoding="utf-8").strip()
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                private = read_key_file(descriptor, path).decode("utf-8", "replace").strip()
+            finally:
+                os.close(descriptor)
     except (OSError, KeyError):
         print("Приватная часть этого ключа уже удалена с сервера (вход им выполнен или прошли сутки).")
         return
@@ -4344,24 +4450,33 @@ def create_ssh_key():
         generate_ssh_key(generated, comment, with_passphrase)
         private_bytes = generated.read_bytes()
         public_line = Path(str(generated) + ".pub").read_text(encoding="utf-8").strip()
-    with as_user(user):
-        directory.mkdir(mode=0o700, exist_ok=True)
-        number = 1
-        while True:
-            path = directory / (f"fw-key-{stamp}.pem" if number == 1 else f"fw-key-{stamp}-{number}.pem")
-            try:
-                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                break
-            except FileExistsError:
-                number += 1
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(private_bytes)
-        os.chmod(path, 0o600)
     add_authorized_key(user, public_line)
-    item = {"id": stamp if number == 1 else f"{stamp}-{number}", "user": user, "file": str(path), "pub": public_line,
-            "fingerprint": ssh_fingerprint(public_line), "comment": comment, "created": time.time(), "state": "pending"}
-    with ssh_keys_locked():
-        save_ssh_keys(load_ssh_keys() + [item])
+    path = None
+    try:
+        with as_user(user):
+            directory.mkdir(mode=0o700, exist_ok=True)
+            number = 1
+            while True:
+                path = directory / (f"fw-key-{stamp}.pem" if number == 1 else f"fw-key-{stamp}-{number}.pem")
+                try:
+                    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                    break
+                except FileExistsError:
+                    number += 1
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(private_bytes)
+            os.chmod(path, 0o600)
+        item = {"id": stamp if number == 1 else f"{stamp}-{number}", "user": user, "file": str(path), "pub": public_line,
+                "fingerprint": ssh_fingerprint(public_line), "comment": comment, "created": time.time(), "state": "pending"}
+        with ssh_keys_locked():
+            save_ssh_keys(load_ssh_keys() + [item])
+    except BaseException:
+        if path is not None:
+            with contextlib.suppress(Exception):
+                wipe_ssh_private({"user": user, "file": str(path)})
+        with contextlib.suppress(Exception):
+            remove_authorized_key(user, public_line)
+        raise
     schedule_ssh_sweep()
     show_ssh_key(item)
 
@@ -4891,7 +5006,6 @@ def apply_rules():
     use_prerouting = ask_prerouting_hook()
     if input("Применить правила и включить ежедневное обновление? Введи «да»: ").strip().casefold() != "да":
         return
-    import uuid
     lock_fd = os.open(DIRECTORY / ".apply.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -4899,26 +5013,34 @@ def apply_rules():
         os.close(lock_fd)
         print("Применение уже идёт в другом окне.")
         return
-    if not clear_stale_rollbacks():
+    try:
+        _apply_rules_locked(use_prerouting)
+    finally:
         os.close(lock_fd)
+
+
+def _apply_rules_locked(use_prerouting):
+    import uuid
+    if not clear_stale_rollbacks():
         print("Новое применение не начато: сначала нужно разобрать прошлое. Повтори позже или смотри «Журнал ошибок».")
         return
     try:
         timeout = confirm_timeout()
     except ValueError as error:
-        os.close(lock_fd)
         print(f"Применение не начато: {error}. Правила не менялись.")
         return
     token = uuid.uuid4().hex
     state = DIRECTORY / (".rollback-" + token)
-    state.mkdir(mode=0o700)
+    staging = DIRECTORY / (".fw-staging-" + token)
     try:
-        (state / ".incomplete").write_text("1\n")
+        staging.mkdir(mode=0o700)
+        (staging / ".incomplete").write_text("1\n")
+        os.rename(staging, state)  # каталог появляется под именем отката сразу с меткой «снимок не снят»
     except OSError as error:
-        shutil.rmtree(state, ignore_errors=True)
-        os.close(lock_fd)
+        shutil.rmtree(staging, ignore_errors=True)
         print(f"Применение не начато: не удалось подготовить откат ({error}). Правила не менялись.")
         return
+    committed = False
     unit = "fw-rollback-" + token
     confirm_unit = unit + "-confirm"
     try:
@@ -4962,7 +5084,8 @@ def apply_rules():
                 subprocess.run(["install", "-m", "0644", str(DIRECTORY / "nftables-restore.conf"), str(NFT_DROPIN)], check=True)
                 subprocess.run(["systemctl", "daemon-reload"], check=True)
             save_confirmed_settings()
-            shutil.rmtree(state)
+            drop_state(state)
+            committed = True
         run("systemctl", "stop", confirm_unit + ".timer")
         if not confirmed:
             paint(33, "ИТОГ: ОТМЕНЕНО — время подтверждения истекло, прежние правила уже восстановлены")
@@ -4984,6 +5107,13 @@ def apply_rules():
         else:
             paint(31, "ИТОГ: ОШИБКА — правила подтверждены, но включить таймер не удалось")
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as error:
+        if committed:
+            print(f"Ошибка после подтверждения: {error}.")
+            run("systemctl", "stop", unit + ".timer")
+            run("systemctl", "stop", confirm_unit + ".timer")
+            paint(31, "ИТОГ: ОШИБКА — правила применены и подтверждены, но последний шаг не завершён "
+                      "(возможно, не включился таймер обновления); смотри «Журнал ошибок»")
+            return
         print(f"Ошибка применения: {error}. Восстанавливаю прежние правила.")
         try:
             rollback_rules(token, locked=True)
@@ -4994,8 +5124,6 @@ def apply_rules():
         run("systemctl", "stop", unit + ".timer")
         run("systemctl", "stop", confirm_unit + ".timer")
         paint(31, "ИТОГ: ОШИБКА — применение не удалось, прежние правила действуют")
-    finally:
-        os.close(lock_fd)
 
 
 def remove_rules():
@@ -5020,6 +5148,11 @@ def _remove_rules_locked():
         print("Проверь состояние службы и таймера. Команда удаления правил не запускалась.")
         return
 
+    # Висящий откат вернул бы удалённые правила: гасим его таймеры и убираем каталоги отката.
+    subprocess.run(["systemctl", "stop", "fw-rollback-*.timer"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    for item in DIRECTORY.glob(".rollback-*"):
+        if item.is_dir() and re.fullmatch(r"[0-9a-f]{32}", item.name[len(".rollback-"):]):
+            drop_state(item)
     (DIRECTORY / "fw.nft").unlink(missing_ok=True)
     (DIRECTORY / "fw.nft.pending").unlink(missing_ok=True)
     (DIRECTORY / "geo.count.pending").unlink(missing_ok=True)
@@ -6109,7 +6242,7 @@ def main():
         restore_password_login(announce=False)
         return
     if sys.argv[1:] == ["--ssh-key-sweep"]:
-        sweep_ssh_keys()
+        safe_sweep()
         return
     if sys.argv[1:] == ["--motd"]:
         motd_notice()
@@ -6133,7 +6266,7 @@ def main():
     if sys.argv[1:] == ["--suggest"]:
         show_suggestion()
         return
-    sweep_ssh_keys()
+    safe_sweep()
     ensure_motd_notice()
     entries = (
         ("Статус и наблюдение", (
@@ -7967,8 +8100,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '7a1cd3e5178898b75f1c358fdd4c35f08c9af32eaab9e7715aa4455831791964' "$stage/update-fw.sh" \
-    '58c13c7b2337122e6b696e1ca6da9dfd7fc8b532791709c9d6b0671fa2f6c92e' "$stage/fw-menu" \
+    '9d5c165dc2b63a3ddd40fad43a501d6353cd13d537679fa1a16bd4fec8d8ebd6' "$stage/update-fw.sh" \
+    'fe9ca9d51f68a3610ab0158b322592279352f1016dba769257e898aee7e03f87' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

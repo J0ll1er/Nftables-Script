@@ -36,9 +36,12 @@ class Blocklist(unittest.TestCase):
         self.assertRegex(rules, r"set bl4 \{ type ipv4_addr; flags interval; auto-merge;\s+elements = \{[^}]*198\.51\.100\.7")
         self.assertRegex(rules, r"set bl6 \{ type ipv6_addr;")
         self.assertIn("set bs4 { type ipv4_addr . inet_service; size 65536; flags dynamic,timeout; timeout 7d; counter;", rules)
-        four = next(line for line in rules.splitlines() if "@bl4" in line and "add" in line)
-        self.assertIn("tcp dport { 22 } ip saddr @bl4 add @bs4 { ip saddr . tcp dport }", four)
-        self.assertTrue(four.rstrip().endswith('counter drop comment "blocklist-ssh"'), four)
+        lines = rules.splitlines()
+        stat = next(line for line in lines if "@bl4" in line and "add" in line)
+        self.assertEqual(stat.strip(), "tcp dport { 22 } ip saddr @bl4 add @bs4 { ip saddr . tcp dport }")
+        four = next(line for line in lines if "@bl4" in line and "drop" in line)
+        self.assertEqual(four.strip(), 'tcp dport { 22 } ip saddr @bl4 counter drop comment "blocklist-ssh"')
+        self.assertLess(lines.index(stat), lines.index(four))
         self.assertIn("blocklist.de SSH", text)
 
     def test_rule_stands_after_trusted_and_before_geo_and_rate(self):

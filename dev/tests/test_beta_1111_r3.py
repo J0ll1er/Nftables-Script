@@ -816,6 +816,21 @@ class ScanAddressesMatchTheServiceNet(unittest.TestCase):
     pass
 
 
+class InstallerWithoutSshd(unittest.TestCase):
+    """Без openssh-server `sshd -T` даёт 127: при set -e и pipefail установщик молча обрывался после вопроса про порты."""
+    def test_missing_sshd_does_not_end_the_installer(self):
+        text = (ROOT.parent / "fw-install.sh").read_text()
+        line = next(item for item in text.splitlines() if item.startswith("ssh_found=$(timeout 5 sshd -T"))
+        with tempfile.TemporaryDirectory() as tmp:
+            for tool in ("timeout", "awk"):
+                found = shutil.which(tool)
+                (Path(tmp) / tool).symlink_to(found)
+            script = "set -euo pipefail\n" + line + "\necho reached:[${ssh_found}]\n"
+            result = subprocess.run([shutil.which("bash"), "-c", script], env={"PATH": tmp}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reached:[]", result.stdout)
+
+
 class ServiceNetworks(unittest.TestCase):
     def test_loopback_link_local_and_multicast_are_dropped(self):
         result, out = normalize(["10.0.0.0/8", "fe80::/10", "169.254.1.0/24", "224.0.0.0/4", "::1", "127.0.0.1",

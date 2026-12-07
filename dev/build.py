@@ -6902,7 +6902,7 @@ new_text = replace_once(new_text, 'systemctl daemon-reload </dev/null\n\nif [ "$
 
 # B10: установщик читал «port» из sshd -T без учёта регистра, как это уже делают меню и обновлятор.
 new_text = replace_once(new_text, """ssh_found=$(timeout 5 sshd -T 2>/dev/null | awk '$1=="port" {print $2}')""",
-                        """ssh_found=$(timeout 5 sshd -T 2>/dev/null | awk 'tolower($1)=="port" {print $2}')""", "1.11.1 р3: установщик, port без учёта регистра")
+                        """ssh_found=$(timeout 5 sshd -T 2>/dev/null | awk 'tolower($1)=="port" {print $2}') || ssh_found=''""", "1.11.1 р3: установщик, port без учёта регистра и без sshd")
 
 new_hashes = {}
 for key, marker in (("update", "FW_UPDATER_FILE"), ("menu", "FW_MENU_FILE"), ("seed", "FW_SEED_FILE")):

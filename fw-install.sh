@@ -8365,7 +8365,7 @@ case " $geo_ports " in
   *" 80 "*) echo 'Внимание: порт 80 под геофильтром сломает продление сертификата Let'\''s Encrypt.' ;;
 esac
 # SSH-порт и геофильтр (установка)
-ssh_found=$(timeout 5 sshd -T 2>/dev/null | awk 'tolower($1)=="port" {print $2}')
+ssh_found=$(timeout 5 sshd -T 2>/dev/null | awk 'tolower($1)=="port" {print $2}') || ssh_found=''
 ssh_conn=${SSH_CONNECTION:-}
 ssh_conn=${ssh_conn##* }
 case "$ssh_conn" in ''|*[!0-9]*) ssh_conn='' ;; esac

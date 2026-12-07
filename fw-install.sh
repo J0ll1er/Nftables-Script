@@ -244,10 +244,15 @@ if [ -f "$ERRLOG" ] && [ "$(wc -l < "$ERRLOG")" -gt 500 ]; then
 fi
 if [ -f "$DIR/fw.conf" ]; then
   conf_error=$(bash -n "$DIR/fw.conf" 2>&1) || fail_keep "синтаксическая ошибка в fw.conf: ${conf_error:0:200}"
+  # bash -n не видит «GEO_PORTS=443 8443» без кавычек: при чтении 8443 запускается как команда и теряется молча.
+  conf_error=$( ( source "$DIR/fw.conf" ) 2>&1 >/dev/null ) || true
+  [ -z "$conf_error" ] || fail_keep "ошибка при чтении fw.conf: ${conf_error:0:200}"
 fi
 source "$DIR/fw.conf"
 if [ -f "$DIR/local.conf" ]; then
   conf_error=$(bash -n "$DIR/local.conf" 2>&1) || fail_keep "синтаксическая ошибка в local.conf: ${conf_error:0:200}"
+  conf_error=$( ( source "$DIR/fw.conf"; source "$DIR/local.conf" ) 2>&1 >/dev/null ) || true
+  [ -z "$conf_error" ] || fail_keep "ошибка при чтении local.conf: ${conf_error:0:200}"
   source "$DIR/local.conf"
 fi
 ZKEEN_URL="${ZKEEN_URL:-https://github.com/jameszeroX/zkeen-ip/releases/latest/download/zkeenip.dat}"
@@ -1581,7 +1586,7 @@ def remove_trusted():
             if not path.exists():
                 continue
             kept = []
-            for line in path.read_text(encoding="utf-8").splitlines():
+            for line in path.read_text(encoding="utf-8-sig").splitlines():
                 value = "".join(line.partition("#")[0].split())
                 if value in chosen:
                     removed.append(value)
@@ -2865,7 +2870,7 @@ def load_scanner_sources():
     for path in files:
         networks = []
         try:
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
                 value = line.partition("#")[0].strip()
                 if not value:
                     continue
@@ -5216,7 +5221,7 @@ def _apply_rules_locked(use_prerouting):
                       "(возможно, не включился таймер обновления); смотри «Журнал ошибок»")
             return
         interrupted = isinstance(error, KeyboardInterrupt)
-        print("Применение прервано (Ctrl+C). Восстанавливаю прежние правила." if interrupted
+        print("\nПрименение прервано (Ctrl+C). Восстанавливаю прежние правила." if interrupted
               else f"Ошибка применения: {error}. Восстанавливаю прежние правила.")
         try:
             rollback_rules(token, locked=True)
@@ -8228,8 +8233,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    'e92358b9e74420a33c39e5b55fccce4d3ef972391cd4c60412867b1adae2ef4a' "$stage/update-fw.sh" \
-    '0ad6e23636220846134853bcdd62d632d0eb6c87d6934bc6ea1fbe4a35edfcd3' "$stage/fw-menu" \
+    'f3aee84a37693fe0ebb008c7c9c85ad00ab06aeb9bab204a52bb48c4e8b0984b' "$stage/update-fw.sh" \
+    'de2f996d0662f41ccb7d18813a03415b7d65f018807385078b5dbfc0eb4f0902' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

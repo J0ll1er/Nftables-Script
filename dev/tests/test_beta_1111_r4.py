@@ -249,7 +249,7 @@ class CtrlCDuringApply(unittest.TestCase):
 
     def test_interrupt_is_a_cancel_with_a_readable_message(self):
         text = self.apply_and_interrupt()
-        self.assertIn("Применение прервано (Ctrl+C)", text)
+        self.assertIn("\nПрименение прервано (Ctrl+C)", text)
         self.assertIn("ИТОГ: ОТМЕНЕНО", text)
         self.assertNotIn("Ошибка применения: .", text)
         self.assertNotIn("ИТОГ: ОШИБКА", text)
@@ -364,6 +364,55 @@ class MenuShebang(unittest.TestCase):
     def test_menu_runs_isolated(self):
         first = (ROOT / "build" / "fw-menu").read_text().splitlines()[0]
         self.assertEqual(first, "#!/usr/bin/python3 -I")
+
+
+class DayOneFindings(unittest.TestCase):
+    """Находки агента, день 1."""
+    BOM = "\ufeff"
+
+    def test_removing_the_first_address_from_a_bom_file_works(self):
+        menu = load_menu()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            menu.DIRECTORY = directory
+            menu.TRUSTED = directory / "trusted.txt"
+            menu.TRUSTED.write_bytes((self.BOM + "1.1.1.1\n2.2.2.2\n").encode())
+            menu.ssh_client = lambda: None
+            menu.offer_apply = lambda: None
+            answers = iter(["1", "да"])
+            menu.input = lambda prompt="": next(answers)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                menu.remove_trusted()
+            text = menu.TRUSTED.read_text(encoding="utf-8-sig")
+            self.assertNotIn("1.1.1.1", text)
+            self.assertIn("2.2.2.2", text)
+            self.assertIn("Удалено: 1.1.1.1", out.getvalue())
+
+    def test_first_extra_address_with_bom_is_labelled(self):
+        menu = load_menu()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            menu.DIRECTORY = directory
+            (directory / "scanner-cache").mkdir()
+            (directory / "extra.txt").write_bytes((self.BOM + "198.51.100.0/24\n").encode())
+            sources = menu.load_scanner_sources()
+            self.assertEqual(menu.owner_of("198.51.100.7", sources), "ваш список")
+
+    def test_unquoted_value_with_a_space_is_an_error(self):
+        text = run_updater("r4_conf_space", TEST_CONF_APPEND="GEO_PORTS=443 8443")
+        self.assertIn("ИТОГ: ОШИБКА", text)
+        self.assertIn("ошибка при чтении fw.conf", text)
+        self.assertNotIn("ВСЁ В ПОРЯДКЕ", text)
+
+    def test_local_conf_with_the_same_mistake_is_an_error(self):
+        text = run_updater("r4_local_space", TEST_LOCAL="BLOCKLIST_SSH=0 1")
+        self.assertIn("ИТОГ: ОШИБКА", text)
+        self.assertIn("ошибка при чтении local.conf", text)
+
+    def test_local_conf_may_use_values_from_fw_conf(self):
+        text = run_updater("r4_local_uses_fw", TEST_LOCAL='GEO_PORTS="$GEO_PORTS"')
+        self.assertIn("ИТОГ: ВСЁ В ПОРЯДКЕ", text)
 
 
 if __name__ == "__main__":

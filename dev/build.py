@@ -6762,6 +6762,40 @@ menu = replace_once(menu, r'''        elif path.exists():
 ''', "1.11.1 р4: сообщение о копии и чистка старых")
 
 
+# ---- 1.11.1: по отчёту агента, день 1 (BOM в удалении адреса и подписи, чтение fw.conf, перенос строки после Ctrl+C)
+
+menu = replace_once(menu, r'''            for line in path.read_text(encoding="utf-8").splitlines():
+                value = "".join(line.partition("#")[0].split())
+                if value in chosen:''', r'''            for line in path.read_text(encoding="utf-8-sig").splitlines():
+                value = "".join(line.partition("#")[0].split())
+                if value in chosen:''', "1.11.1 р4д1: удаление адреса из файла с BOM")
+menu = replace_once(menu, r'''            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                value = line.partition("#")[0].strip()
+                if not value:
+                    continue
+                try:
+                    networks.append(ipaddress.ip_network(value, strict=False))''', r'''            for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                value = line.partition("#")[0].strip()
+                if not value:
+                    continue
+                try:
+                    networks.append(ipaddress.ip_network(value, strict=False))''', "1.11.1 р4д1: подпись по extra.txt с BOM")
+menu = replace_once(menu, r'''print("Применение прервано (Ctrl+C). Восстанавливаю прежние правила." if interrupted''',
+                    r'''print("\nПрименение прервано (Ctrl+C). Восстанавливаю прежние правила." if interrupted''', "1.11.1 р4д1: перенос строки после Ctrl+C")
+
+upd = replace_once(upd, r'''  conf_error=$(bash -n "$DIR/fw.conf" 2>&1) || fail_keep "синтаксическая ошибка в fw.conf: ${conf_error:0:200}"
+fi''', r'''  conf_error=$(bash -n "$DIR/fw.conf" 2>&1) || fail_keep "синтаксическая ошибка в fw.conf: ${conf_error:0:200}"
+  # bash -n не видит «GEO_PORTS=443 8443» без кавычек: при чтении 8443 запускается как команда и теряется молча.
+  conf_error=$( ( source "$DIR/fw.conf" ) 2>&1 >/dev/null ) || true
+  [ -z "$conf_error" ] || fail_keep "ошибка при чтении fw.conf: ${conf_error:0:200}"
+fi''', "1.11.1 р4д1: чтение fw.conf без сообщений об ошибках")
+upd = replace_once(upd, r'''  conf_error=$(bash -n "$DIR/local.conf" 2>&1) || fail_keep "синтаксическая ошибка в local.conf: ${conf_error:0:200}"
+''', r'''  conf_error=$(bash -n "$DIR/local.conf" 2>&1) || fail_keep "синтаксическая ошибка в local.conf: ${conf_error:0:200}"
+  conf_error=$( ( source "$DIR/fw.conf"; source "$DIR/local.conf" ) 2>&1 >/dev/null ) || true
+  [ -z "$conf_error" ] || fail_keep "ошибка при чтении local.conf: ${conf_error:0:200}"
+''', "1.11.1 р4д1: чтение local.conf без сообщений об ошибках")
+
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):

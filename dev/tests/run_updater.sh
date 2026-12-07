@@ -22,6 +22,7 @@ EOF
 printf 'AS61280\nAS34500\n' > "$T/fw/asn.txt"
 : > "$T/fw/extra.txt"; echo 192.0.2.250 > "$T/fw/trusted.txt"
 [ -z "${TEST_CONF_APPEND:-}" ] || printf '%s\n' "$TEST_CONF_APPEND" >> "$T/fw/fw.conf"
+[ -z "${TEST_LOCAL:-}" ] || printf '%s\n' "$TEST_LOCAL" > "$T/fw/local.conf"
 [ -z "${TEST_WIDE_OK:-}" ] || printf '%s\n' "$TEST_WIDE_OK" > "$T/fw/wide-ok.txt"
 [ -z "${TEST_TRUSTED:-}" ] || printf '%s\n' "$TEST_TRUSTED" >> "$T/fw/trusted.txt"
 [ -z "${TEST_EXTRA:-}" ] || printf '%s\n' "$TEST_EXTRA" > "$T/fw/extra.txt"

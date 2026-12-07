@@ -396,5 +396,5 @@ class InstallerAsn(unittest.TestCase):
         script = (REPO / "fw-install.sh").read_text()
         install = script.split("# ----------------------------------------------------------- новая установка", 1)[1]
         self.assertIn('ip -4 route get 1.1.1.1', install)
-        self.assertIn('if [ "$enable_lan" = да ]; then lan_default=$lan_candidate; fi', install)
+        self.assertIn('case "$enable_lan" in да|Да|ДА|yes|Yes|YES|y|Y|1) lan_default=$lan_candidate ;; esac', install)
         self.assertIn('printf \'LAN_ALLOW="%s"\\n\' "$lan_default"', install)

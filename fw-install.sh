@@ -228,7 +228,12 @@ if [ "$PENDING" = 0 ] && [ "$DRY" = 0 ]; then
   exec 8>"$DIR/.apply.lock" || fail_keep "не открылся lock применения"
   BL_LOCK_BUSY=0
   if ! flock -n -x 8; then
-    [ "$BL_ONLY" = 1 ] || fail_keep "ручное применение ещё не подтверждено"
+    if [ "$BL_ONLY" != 1 ]; then
+      note "WARN: ручное применение ещё не подтверждено — запуск по таймеру пропущен"
+      RESULT_SET=1   # это не сбой обновления: last-result остаётся прежним
+      paint 33 "ИТОГ: ПРОПУЩЕНО — ручное применение ещё не подтверждено, правила не тронуты" 2 >&2
+      exit 1
+    fi
     BL_LOCK_BUSY=1   # --blocklist: не ошибка, цепочка таймеров продолжится ниже
   fi
 fi
@@ -237,8 +242,14 @@ fi
 if [ -f "$ERRLOG" ] && [ "$(wc -l < "$ERRLOG")" -gt 500 ]; then
   ( umask 077; tail -n 300 "$ERRLOG" > "$ERRLOG.new" ) && mv -f "$ERRLOG.new" "$ERRLOG"
 fi
+if [ -f "$DIR/fw.conf" ]; then
+  conf_error=$(bash -n "$DIR/fw.conf" 2>&1) || fail_keep "синтаксическая ошибка в fw.conf: ${conf_error:0:200}"
+fi
 source "$DIR/fw.conf"
-[ -f "$DIR/local.conf" ] && source "$DIR/local.conf"
+if [ -f "$DIR/local.conf" ]; then
+  conf_error=$(bash -n "$DIR/local.conf" 2>&1) || fail_keep "синтаксическая ошибка в local.conf: ${conf_error:0:200}"
+  source "$DIR/local.conf"
+fi
 ZKEEN_URL="${ZKEEN_URL:-https://github.com/jameszeroX/zkeen-ip/releases/latest/download/zkeenip.dat}"
 GEO_TAG="${GEO_TAG:-ru}"; MIN_RU="${MIN_RU:-1000}"
 [ -n "${GEO_PORTS:-}" ] || fail_keep "в fw.conf не задан GEO_PORTS (порты под геофильтром)"
@@ -330,7 +341,8 @@ done
 V4='^([0-9]{1,3}\.){3}[0-9]{1,3}(/([1-9]|[12][0-9]|3[0-2]))?$'
 V6='^[0-9a-fA-F]*:[0-9a-fA-F:]*(/([1-9][0-9]?|1[01][0-9]|12[0-8]))?$'
 # ::ffff:a.b.c.d (IPv4 в записи IPv6) приводится к обычному IPv4: иначе он не попал бы ни в один набор.
-clean() { sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\.[0-9]+){3})$/\1/' "$@" 2>/dev/null | grep -v '^$'; }
+debom() { LC_ALL=C sed 's/\xEF\xBB\xBF//g' "$@"; }   # метка порядка байтов UTF-8 из Блокнота Windows
+clean() { debom "$@" 2>/dev/null | sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\.[0-9]+){3})$/\1/' | grep -v '^$'; }
 split() { clean "$1" | grep -E "$V4" | sort -u > "$2"; clean "$1" | grep -E "$V6" | sort -u > "$3"; }
 
 # Свои списки с GitHub: /opt/fw/sources.txt, на строку одна запись
@@ -909,14 +921,14 @@ if [ "$asn_total" -gt 0 ]; then
   echo "$asn_line"
   if [ "$asn_warn" = 1 ]; then logline "WARN: $asn_line"; fi
 fi
-cat "$DIR/extra.txt" >> "$TMP/scan_raw" 2>/dev/null
+debom "$DIR/extra.txt" >> "$TMP/scan_raw" 2>/dev/null
 normalize_scanners "$TMP/scan_raw" "$TMP/scan_normalized" || fail_keep "список сканеров некорректен"
 # DDNS: DDNS-адреса из trusted*.txt превращаются в IP. Ответ принимается только из глобальных адресов,
 # не больше 8 на DDNS-адрес; при сбое DNS берётся кэш не старше DDNS_CACHE_HOURS часов.
 DDNS_CACHE_HOURS="${DDNS_CACHE_HOURS:-72}"
 ddns_resolve() {
   local names="$TMP/ddns_names" out
-  cat "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null > "$names"
+  debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null > "$names"
   : > "$TMP/ddns_ips"
   grep -qE '[A-Za-z]' "$names" || return 0
   if ! out=$(timeout 60 python3 - "$names" "$DIR/ddns-cache.txt" "$TMP/ddns_ips" "$DRY" "$DDNS_CACHE_HOURS" <<'PY_DDNS'
@@ -1015,7 +1027,7 @@ PY_DDNS
 ddns_resolve
 # Исключить из внешних блокировок сети, которые затрагивают доверенные или LAN.
 printf '%s\n' "$LAN_ALLOW" | tr ' ,' '\n\n' > "$TMP/lan_raw"
-{ cat "$TMP/lan_raw" "$TMP/ddns_ips"; cat "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null; } > "$TMP/protected_raw"
+{ cat "$TMP/lan_raw" "$TMP/ddns_ips"; debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null; } > "$TMP/protected_raw"
 if ! removed=$(python3 - "$TMP/scan_normalized" "$TMP/protected_raw" 2>"$TMP/overlap.err" <<'PY'
 import ipaddress
 from pathlib import Path
@@ -1031,7 +1043,10 @@ try:
         value = line.partition('#')[0].strip()
         if not value or HOST.match(value.lower()):
             continue
-        net = ipaddress.ip_network(value)
+        try:
+            net = ipaddress.ip_network(value)
+        except ValueError:
+            raise ValueError(f"в trusted.txt или trusted.local.txt строка «{value[:80]}» не похожа на адрес, подсеть или DDNS-имя")
         if net.version == 6 and net.network_address.ipv4_mapped is not None:
             if '/' in value:
                 raise ValueError(f"{value}: запиши адрес в обычном виде IPv4, без ::ffff:")
@@ -1053,7 +1068,7 @@ PY
 split "$TMP/scan_normalized" "$TMP/sc4" "$TMP/sc6"
 
 # 3. Trusted: общий + локальный
-cat "$DIR/trusted.txt" "$DIR/trusted.local.txt" "$TMP/ddns_ips" 2>/dev/null > "$TMP/tr_raw"
+debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" "$TMP/ddns_ips" 2>/dev/null > "$TMP/tr_raw"
 split "$TMP/tr_raw" "$TMP/tr4" "$TMP/tr6"
 
 # 4. API-доступ
@@ -1378,7 +1393,7 @@ def ssh_client():
 
 def entries(path):
     if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
             value = "".join(line.partition("#")[0].split())
             if value:
                 yield value
@@ -1484,7 +1499,7 @@ def trusted_records():
     for path in (TRUSTED, DIRECTORY / "trusted.local.txt"):
         if not path.exists():
             continue
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
             body, _, comment = line.partition("#")
             value = "".join(body.split())
             if not value:
@@ -1841,7 +1856,7 @@ def remove_manual_entries():
     with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         kept = []
-        for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
+        for line in path.read_text(encoding="utf-8-sig").splitlines(keepends=True):
             value = "".join(line.partition("#")[0].split())
             if not value or normal(value) not in targets:
                 kept.append(line)
@@ -3700,6 +3715,11 @@ def ask_yes_within(prompt, again, timeout):
     # Читаем напрямую из дескриптора: если ввод пришёл пачкой (вставка, лишний Enter), буфер Python не прячет оставшиеся строки от select.
     fd = sys.stdin.fileno()
     pending = b""
+    try:
+        import termios
+        termios.tcflush(fd, termios.TCIFLUSH)  # «да», набранное до вопроса, не должно подтвердить правила без проверки
+    except Exception:
+        pass  # не терминал (канал, файл): сбрасывать нечего
     deadline = time.monotonic() + min(timeout, 86400)  # select() не принимает огромные сроки
     print(prompt, end="", flush=True)
     while True:
@@ -4054,6 +4074,8 @@ def clean_ssh_item(entry):
             item[key] = ""
     if not isinstance(item.get("user"), str) or not item["user"]:
         item["user"] = "root"
+    for key in ("comment", "fingerprint"):
+        item[key] = clean_text(item[key])  # только для показа: escape-последовательности из файла экран не очищают
     import math
     for key in ("created", "used"):
         if isinstance(item.get(key), bool) or not isinstance(item.get(key), (int, float)) or not math.isfinite(item[key]):
@@ -4318,11 +4340,15 @@ def unlink_key_file(path):
 
 def wipe_ssh_private(item):
     import errno
+    import pwd
     path = Path(item.get("file", ""))
     try:
         context = user_files(item.get("user", "root"), path)
+        home_entry = pwd.getpwnam(item.get("user", "root"))
     except KeyError:
         return  # пользователя уже нет, домашний каталог не наш
+    if path.parent != Path(home_entry.pw_dir) / ".fw-key" or not path.name.startswith("fw-key-"):
+        return  # запись не про ключ fw-menu (повреждённый ssh-keys.json): чужие файлы не затираем
     with context:
         try:
             descriptor = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -5164,16 +5190,21 @@ def _apply_rules_locked(use_prerouting):
             paint(31, "ИТОГ: ОШИБКА — правила применены и подтверждены, но последний шаг не завершён "
                       "(возможно, не включился таймер обновления); смотри «Журнал ошибок»")
             return
-        print(f"Ошибка применения: {error}. Восстанавливаю прежние правила.")
+        interrupted = isinstance(error, KeyboardInterrupt)
+        print("Применение прервано (Ctrl+C). Восстанавливаю прежние правила." if interrupted
+              else f"Ошибка применения: {error}. Восстанавливаю прежние правила.")
         try:
             rollback_rules(token, locked=True)
         except (OSError, subprocess.CalledProcessError) as rollback_error:
             print(f"Откат не удался: {rollback_error}. Таймер отката остаётся и повторит его позже.")
             paint(31, "ИТОГ: ОШИБКА — откат не завершён, таймер отката повторит его (смотри «Журнал ошибок»)")
             return
-        run("systemctl", "stop", unit + ".timer")
-        run("systemctl", "stop", confirm_unit + ".timer")
-        paint(31, "ИТОГ: ОШИБКА — применение не удалось, прежние правила действуют")
+        for stopped in (unit, confirm_unit):  # таймера отката или подтверждения может ещё не быть: без шума systemctl
+            subprocess.run(["systemctl", "stop", stopped + ".timer"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if interrupted:
+            paint(33, "ИТОГ: ОТМЕНЕНО — применение прервано, прежние правила действуют")
+        else:
+            paint(31, "ИТОГ: ОШИБКА — применение не удалось, прежние правила действуют")
 
 
 def remove_rules():
@@ -5199,7 +5230,7 @@ def _remove_rules_locked():
         return
 
     # Висящий откат вернул бы удалённые правила: гасим его таймеры и убираем каталоги отката.
-    subprocess.run(["systemctl", "stop", "fw-rollback-*.timer"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["systemctl", "stop", "fw-rollback-*.timer", "fw-blocklist-*.timer"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     for item in DIRECTORY.glob(".rollback-*"):
         if item.is_dir() and re.fullmatch(r"[0-9a-f]{32}", item.name[len(".rollback-"):]):
             drop_state(item)
@@ -5807,6 +5838,8 @@ def write_uninstall_restore(backup, installed_files, keep_guard, enabled_units, 
         lines.append("systemctl enable " + " ".join(enabled_units))
     if timer_active:
         lines.append("systemctl start fw-update.timer")
+    if "fw-watchdog.timer" in enabled_units:
+        lines.append("systemctl start fw-watchdog.timer")
     lines.append("echo 'Прежняя установка восстановлена.'")
     script = backup / "restore.sh"
     script.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -8169,8 +8202,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '7330f4a6ab84ab9f34ff637a9ed82c42021560573f0e96c08a7a531b4a976ab7' "$stage/update-fw.sh" \
-    '6adeb9719a86e0033f33915e1b7a51319e807bdf2a6eb86adf2bc9ce9634a435' "$stage/fw-menu" \
+    'e92358b9e74420a33c39e5b55fccce4d3ef972391cd4c60412867b1adae2ef4a' "$stage/update-fw.sh" \
+    'de322ae8f148eb9f01dbb385bb761939ff6fa99b92abb086cd785f6a41031571' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1
@@ -8209,9 +8242,12 @@ import subprocess
 
 def valid(value):
     try:
-        return str(ipaddress.ip_address(value.strip("[]")))
+        address = ipaddress.ip_address(value.strip("[]"))
     except ValueError:
         return ""
+    if address.version == 6 and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return str(address)
 
 connection = os.environ.get("SSH_CONNECTION", "").split()
 client = valid(connection[0]) if connection else ""
@@ -8417,7 +8453,7 @@ PY
 )
 if [ -n "$lan_candidate" ]; then
   ask enable_lan "Адрес сервера $server_ip находится в $lan_candidate. Разрешить эту подсеть через LAN_ALLOW? да/нет" да
-  if [ "$enable_lan" = да ]; then lan_default=$lan_candidate; fi
+  case "$enable_lan" in да|Да|ДА|yes|Yes|YES|y|Y|1) lan_default=$lan_candidate ;; esac
 fi
 
 # --- вопрос про blocklist.de ---
@@ -8428,8 +8464,8 @@ if [ -z "$blocklist_ssh" ]; then
   ask blocklist_ssh 'Включить блокировку по blocklist.de? да/нет' 'да'
 fi
 case "$blocklist_ssh" in
-  да|yes|y|1) blocklist_ssh=да ;;
-  нет|no|n|0) blocklist_ssh=нет ;;
+  да|Да|ДА|yes|Yes|YES|y|Y|1) blocklist_ssh=да ;;
+  нет|Нет|НЕТ|no|No|NO|n|N|0) blocklist_ssh=нет ;;
   *) echo 'Для blocklist.de нужен ответ да или нет (FW_BLOCKLIST_SSH). Ничего не установлено.' >&2; exit 1 ;;
 esac
 # --- конец вопроса про blocklist.de ---

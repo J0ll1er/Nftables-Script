@@ -278,7 +278,7 @@ class ApplyWindows(Base):
         with mock.patch("builtins.input", return_value="да"), mock.patch("subprocess.run", run), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.menu.remove_rules()
-        self.assertIn(["systemctl", "stop", "fw-rollback-*.timer"], self.calls)
+        self.assertIn(["systemctl", "stop", "fw-rollback-*.timer", "fw-blocklist-*.timer"], self.calls)
         self.assertFalse(state.exists(), "каталог отката убран, иначе таймер вернёт удалённые правила")
         self.assertEqual(list(self.dir.glob(".rollback-*")), [])
 

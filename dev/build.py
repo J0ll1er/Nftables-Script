@@ -6583,6 +6583,135 @@ menu = replace_once(menu, r'''    try:
         return''', "1.11.1 р3: remove без падения при none")
 
 
+# ---- 1.11.1: аудит, раунд 4 (прогон в WSL: Н1, Н3, Н8, Н11, Н13)
+
+# Н11: метка порядка байтов (BOM из Блокнота Windows) в trusted.txt, extra.txt, asn.txt ломала обновление целиком.
+upd = replace_once(upd, r'''clean() { sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\.[0-9]+){3})$/\1/' "$@" 2>/dev/null | grep -v '^$'; }''',
+                   r'''debom() { LC_ALL=C sed 's/\xEF\xBB\xBF//g' "$@"; }   # метка порядка байтов UTF-8 из Блокнота Windows
+clean() { debom "$@" 2>/dev/null | sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\.[0-9]+){3})$/\1/' | grep -v '^$'; }''', "1.11.1 р4: clean без BOM")
+upd = replace_once(upd, r'''cat "$DIR/extra.txt" >> "$TMP/scan_raw" 2>/dev/null''',
+                   r'''debom "$DIR/extra.txt" >> "$TMP/scan_raw" 2>/dev/null''', "1.11.1 р4: extra без BOM")
+upd = replace_once(upd, r'''  cat "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null > "$names"''',
+                   r'''  debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null > "$names"''', "1.11.1 р4: DDNS-имена без BOM")
+upd = replace_once(upd, r'''{ cat "$TMP/lan_raw" "$TMP/ddns_ips"; cat "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null; } > "$TMP/protected_raw"''',
+                   r'''{ cat "$TMP/lan_raw" "$TMP/ddns_ips"; debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null; } > "$TMP/protected_raw"''', "1.11.1 р4: защищённые адреса без BOM")
+upd = replace_once(upd, r'''cat "$DIR/trusted.txt" "$DIR/trusted.local.txt" "$TMP/ddns_ips" 2>/dev/null > "$TMP/tr_raw"''',
+                   r'''debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" "$TMP/ddns_ips" 2>/dev/null > "$TMP/tr_raw"''', "1.11.1 р4: доверенные без BOM")
+
+# Н13: синтаксическая ошибка в fw.conf или local.conf больше не даёт зелёный итог.
+upd = replace_once(upd, r'''source "$DIR/fw.conf"
+[ -f "$DIR/local.conf" ] && source "$DIR/local.conf"
+''', r'''if [ -f "$DIR/fw.conf" ]; then
+  conf_error=$(bash -n "$DIR/fw.conf" 2>&1) || fail_keep "синтаксическая ошибка в fw.conf: ${conf_error:0:200}"
+fi
+source "$DIR/fw.conf"
+if [ -f "$DIR/local.conf" ]; then
+  conf_error=$(bash -n "$DIR/local.conf" 2>&1) || fail_keep "синтаксическая ошибка в local.conf: ${conf_error:0:200}"
+  source "$DIR/local.conf"
+fi
+''', "1.11.1 р4: проверка синтаксиса конфигов")
+
+# Н3: таймерный запуск, пока меню ждёт подтверждения, не оставляет в last-result «error».
+upd = replace_once(upd, r'''    [ "$BL_ONLY" = 1 ] || fail_keep "ручное применение ещё не подтверждено"''',
+                   r'''    if [ "$BL_ONLY" != 1 ]; then
+      note "WARN: ручное применение ещё не подтверждено — запуск по таймеру пропущен"
+      RESULT_SET=1   # это не сбой обновления: last-result остаётся прежним
+      paint 33 "ИТОГ: ПРОПУЩЕНО — ручное применение ещё не подтверждено, правила не тронуты" 2 >&2
+      exit 1
+    fi''', "1.11.1 р4: занятое применение не пишет error")
+
+# Н11 (меню): BOM в первой строке списков не превращает адрес в «мусор».
+menu = replace_once(menu, r'''def entries(path):
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():''', r'''def entries(path):
+    if path.exists():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():''', "1.11.1 р4: меню, BOM в списках")
+menu = replace_once(menu, r'''        for line in path.read_text(encoding="utf-8").splitlines():
+            body, _, comment = line.partition("#")''', r'''        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            body, _, comment = line.partition("#")''', "1.11.1 р4: меню, BOM в доверенных")
+menu = replace_once(menu, r'''        for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
+            value = "".join(line.partition("#")[0].split())
+            if not value or normal(value) not in targets:''', r'''        for line in path.read_text(encoding="utf-8-sig").splitlines(keepends=True):
+            value = "".join(line.partition("#")[0].split())
+            if not value or normal(value) not in targets:''', "1.11.1 р4: меню, BOM при удалении записей")
+
+# Н1: то, что набрано заранее, пока применялись правила, подтверждением не считается.
+menu = replace_once(menu, r'''    deadline = time.monotonic() + min(timeout, 86400)  # select() не принимает огромные сроки
+    print(prompt, end="", flush=True)''', r'''    try:
+        import termios
+        termios.tcflush(fd, termios.TCIFLUSH)  # «да», набранное до вопроса, не должно подтвердить правила без проверки
+    except Exception:
+        pass  # не терминал (канал, файл): сбрасывать нечего
+    deadline = time.monotonic() + min(timeout, 86400)  # select() не принимает огромные сроки
+    print(prompt, end="", flush=True)''', "1.11.1 р4: заранее набранное «да»")
+
+# Н8: зачистка трогает только ключ fw-menu в каталоге .fw-key своего пользователя, а не любой путь из ssh-keys.json.
+menu = replace_once(menu, r'''    path = Path(item.get("file", ""))
+    try:
+        context = user_files(item.get("user", "root"), path)
+    except KeyError:
+        return  # пользователя уже нет, домашний каталог не наш
+    with context:''', r'''    import pwd
+    path = Path(item.get("file", ""))
+    try:
+        context = user_files(item.get("user", "root"), path)
+        home_entry = pwd.getpwnam(item.get("user", "root"))
+    except KeyError:
+        return  # пользователя уже нет, домашний каталог не наш
+    if path.parent != Path(home_entry.pw_dir) / ".fw-key" or not path.name.startswith("fw-key-"):
+        return  # запись не про ключ fw-menu (повреждённый ssh-keys.json): чужие файлы не затираем
+    with context:''', "1.11.1 р4: зачистка только своих ключей")
+
+
+# ---- 1.11.1: аудит, раунд 4, часть 2 (Н4, Н5, Н9, Н12, Н20)
+
+# Н12: мусорная строка в trusted назвала бы файл, а не только «does not appear to be an IPv4 or IPv6 network».
+upd = replace_once(upd, r'''        net = ipaddress.ip_network(value)
+        if net.version == 6 and net.network_address.ipv4_mapped is not None:''', r'''        try:
+            net = ipaddress.ip_network(value)
+        except ValueError:
+            raise ValueError(f"в trusted.txt или trusted.local.txt строка «{value[:80]}» не похожа на адрес, подсеть или DDNS-имя")
+        if net.version == 6 and net.network_address.ipv4_mapped is not None:''', "1.11.1 р4: понятная ошибка про мусор в trusted")
+
+# Н9: управляющие символы из испорченного ssh-keys.json не доходят до экрана.
+menu = replace_once(menu, r'''    if not isinstance(item.get("user"), str) or not item["user"]:
+        item["user"] = "root"
+''', r'''    if not isinstance(item.get("user"), str) or not item["user"]:
+        item["user"] = "root"
+    for key in ("comment", "fingerprint"):
+        item[key] = clean_text(item[key])  # только для показа: escape-последовательности из файла экран не очищают
+''', "1.11.1 р4: чистка полей ключа для экрана")
+
+# Н5: Ctrl+C во время применения — это отмена, а не ошибка; без пустого «Ошибка применения: .» и шума systemctl.
+menu = replace_once(menu, r'''        print(f"Ошибка применения: {error}. Восстанавливаю прежние правила.")''',
+                    r'''        interrupted = isinstance(error, KeyboardInterrupt)
+        print("Применение прервано (Ctrl+C). Восстанавливаю прежние правила." if interrupted
+              else f"Ошибка применения: {error}. Восстанавливаю прежние правила.")''', "1.11.1 р4: Ctrl+C при применении, текст")
+menu = replace_once(menu, r'''        run("systemctl", "stop", unit + ".timer")
+        run("systemctl", "stop", confirm_unit + ".timer")
+        paint(31, "ИТОГ: ОШИБКА — применение не удалось, прежние правила действуют")''',
+                    r'''        for stopped in (unit, confirm_unit):  # таймера отката или подтверждения может ещё не быть: без шума systemctl
+            subprocess.run(["systemctl", "stop", stopped + ".timer"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if interrupted:
+            paint(33, "ИТОГ: ОТМЕНЕНО — применение прервано, прежние правила действуют")
+        else:
+            paint(31, "ИТОГ: ОШИБКА — применение не удалось, прежние правила действуют")''', "1.11.1 р4: Ctrl+C при применении, итог")
+
+# Н4: «Удалить правила» гасит и отложенный запуск списка blocklist.de.
+menu = replace_once(menu, r'''    subprocess.run(["systemctl", "stop", "fw-rollback-*.timer"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)''',
+                    r'''    subprocess.run(["systemctl", "stop", "fw-rollback-*.timer", "fw-blocklist-*.timer"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)''',
+                    "1.11.1 р4: удаление правил гасит таймер blocklist")
+
+# Н20: restore.sh после удаления не только включает, но и запускает сторож правил.
+menu = replace_once(menu, r'''    if timer_active:
+        lines.append("systemctl start fw-update.timer")
+    lines.append("echo 'Прежняя установка восстановлена.'")''', r'''    if timer_active:
+        lines.append("systemctl start fw-update.timer")
+    if "fw-watchdog.timer" in enabled_units:
+        lines.append("systemctl start fw-watchdog.timer")
+    lines.append("echo 'Прежняя установка восстановлена.'")''', "1.11.1 р4: restore.sh запускает сторож")
+
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):
@@ -6903,6 +7032,27 @@ new_text = replace_once(new_text, 'systemctl daemon-reload </dev/null\n\nif [ "$
 # B10: установщик читал «port» из sshd -T без учёта регистра, как это уже делают меню и обновлятор.
 new_text = replace_once(new_text, """ssh_found=$(timeout 5 sshd -T 2>/dev/null | awk '$1=="port" {print $2}')""",
                         """ssh_found=$(timeout 5 sshd -T 2>/dev/null | awk 'tolower($1)=="port" {print $2}') || ssh_found=''""", "1.11.1 р3: установщик, port без учёта регистра и без sshd")
+
+# Н17 и Н6: установщик приводит ::ffff:a.b.c.d к IPv4 и понимает «Да»/«yes» в вопросе про LAN_ALLOW и blocklist.
+new_text = replace_once(new_text, '''def valid(value):
+    try:
+        return str(ipaddress.ip_address(value.strip("[]")))
+    except ValueError:
+        return ""
+''', '''def valid(value):
+    try:
+        address = ipaddress.ip_address(value.strip("[]"))
+    except ValueError:
+        return ""
+    if address.version == 6 and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return str(address)
+''', "1.11.1 р4: установщик, IPv4-mapped адрес администратора")
+new_text = replace_once(new_text, '''  if [ "$enable_lan" = да ]; then lan_default=$lan_candidate; fi''',
+                        '''  case "$enable_lan" in да|Да|ДА|yes|Yes|YES|y|Y|1) lan_default=$lan_candidate ;; esac''', "1.11.1 р4: установщик, LAN_ALLOW понимает «Да»")
+new_text = replace_once(new_text, '''  да|yes|y|1) blocklist_ssh=да ;;
+  нет|no|n|0) blocklist_ssh=нет ;;''', '''  да|Да|ДА|yes|Yes|YES|y|Y|1) blocklist_ssh=да ;;
+  нет|Нет|НЕТ|no|No|NO|n|N|0) blocklist_ssh=нет ;;''', "1.11.1 р4: установщик, blocklist понимает «Да»")
 
 new_hashes = {}
 for key, marker in (("update", "FW_UPDATER_FILE"), ("menu", "FW_MENU_FILE"), ("seed", "FW_SEED_FILE")):

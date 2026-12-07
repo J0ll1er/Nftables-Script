@@ -282,12 +282,12 @@ class SshKeySymlinks(unittest.TestCase):
         self.assert_victim_untouched()
 
     def test_wipe_does_not_touch_a_file_behind_a_symlinked_dir(self):
-        secret = self.victim / "k.pem"
+        secret = self.victim / "fw-key-k.pem"
         secret.write_text("secret")
-        self.__class__._victim_files = ["k.pem"]
+        self.__class__._victim_files = ["fw-key-k.pem"]
         self.addCleanup(setattr, self.__class__, "_victim_files", [])
         self.link(".fw-key", self.victim)
-        item = {"file": str(self.home / ".fw-key" / "k.pem"), "user": "fwtest"}
+        item = {"file": str(self.home / ".fw-key" / "fw-key-k.pem"), "user": "fwtest"}
         with self.assertRaises(PermissionError):
             self.menu.wipe_ssh_private(item)
         self.assertEqual(secret.read_text(), "secret")
@@ -310,10 +310,10 @@ class SshKeySymlinks(unittest.TestCase):
         os.chown(directory, self.NOBODY, self.NOBODY)
         secret = self.victim / "keep"
         secret.write_text("keep")
-        os.symlink(secret, directory / "k.pem")
-        os.lchown(directory / "k.pem", self.NOBODY, self.NOBODY)
-        self.menu.wipe_ssh_private({"file": str(directory / "k.pem"), "user": "fwtest"})
-        self.assertFalse((directory / "k.pem").is_symlink())
+        os.symlink(secret, directory / "fw-key-k.pem")
+        os.lchown(directory / "fw-key-k.pem", self.NOBODY, self.NOBODY)
+        self.menu.wipe_ssh_private({"file": str(directory / "fw-key-k.pem"), "user": "fwtest"})
+        self.assertFalse((directory / "fw-key-k.pem").is_symlink())
         self.assertEqual(secret.read_text(), "keep")
 
     def test_normal_flow_creates_files_owned_by_the_user(self):
@@ -378,14 +378,14 @@ class SshKeySymlinks(unittest.TestCase):
     def test_outside_home_wipe_removes_the_link_not_the_target(self):
         target, victim = self.legacy_outside()
         self.menu.wipe_ssh_private({"file": str(target), "user": "fwtest"})
-        self.assertFalse(target.is_symlink() or target.exists())
+        self.assertTrue(target.is_symlink(), "путь вне ~/.fw-key не трогается вообще")
         self.assertIn(blob("r"), victim.read_text())
 
     def test_wipe_overwrites_and_removes_a_regular_file_and_ignores_a_missing_one(self):
         directory = self.home / ".fw-key"
         directory.mkdir()
         os.chown(directory, self.NOBODY, self.NOBODY)
-        private = directory / "k.pem"
+        private = directory / "fw-key-k.pem"
         private.write_text("secret-secret-secret")
         os.chown(private, self.NOBODY, self.NOBODY)
         self.menu.wipe_ssh_private({"file": str(private), "user": "fwtest"})

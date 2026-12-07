@@ -313,5 +313,58 @@ class SmallThings(unittest.TestCase):
         self.assertNotIn('[ "$enable_lan" = да ]', text)
 
 
+class RollbackKeepsYourEdits(unittest.TestCase):
+    """Н2: откат возвращает подтверждённые настройки, но перезаписанные ручные правки не теряются."""
+
+    def setUp(self):
+        self.menu = load_menu()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name) / "fw"
+        self.dir.mkdir()
+        self.menu.DIRECTORY = self.dir
+        self.menu.SCHEDULE_FILE = Path(self.tmp.name) / "schedule.conf"
+        self.saved = Path(self.tmp.name) / "saved"
+        self.saved.mkdir()
+        (self.saved / ".complete").write_text("1\n")
+
+    def test_changed_and_deleted_files_are_copied_before_the_rollback(self):
+        (self.saved / "trusted.txt").write_text("1.1.1.1\n")
+        (self.dir / "trusted.txt").write_text("1.1.1.1\n2.2.2.2  # моя правка\n")
+        (self.dir / "extra.txt").write_text("3.3.3.3\n")  # в подтверждённой копии такого файла не было
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            changed = self.menu.restore_settings(self.saved)
+        self.assertEqual((self.dir / "trusted.txt").read_text(), "1.1.1.1\n")
+        self.assertFalse((self.dir / "extra.txt").exists())
+        self.assertTrue(changed)
+        copies = list(self.dir.glob(".rolled-back-*"))
+        self.assertEqual(len(copies), 1)
+        self.assertIn("2.2.2.2", (copies[0] / "trusted.txt").read_text())
+        self.assertEqual((copies[0] / "extra.txt").read_text(), "3.3.3.3\n")
+        self.assertIn(str(copies[0]), out.getvalue())
+
+    def test_nothing_changed_nothing_copied(self):
+        (self.saved / "trusted.txt").write_text("1.1.1.1\n")
+        (self.dir / "trusted.txt").write_text("1.1.1.1\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.menu.restore_settings(self.saved), [])
+        self.assertEqual(list(self.dir.glob(".rolled-back-*")), [])
+
+    def test_old_copies_are_pruned(self):
+        for number in range(8):
+            (self.dir / f".rolled-back-2026010{number}-000000").mkdir()
+        self.menu.prune_rolled_back(keep=5)
+        self.assertEqual(len(list(self.dir.glob(".rolled-back-*"))), 5)
+        self.assertTrue((self.dir / ".rolled-back-20260107-000000").exists())
+        self.assertFalse((self.dir / ".rolled-back-20260100-000000").exists())
+
+
+class MenuShebang(unittest.TestCase):
+    def test_menu_runs_isolated(self):
+        first = (ROOT / "build" / "fw-menu").read_text().splitlines()[0]
+        self.assertEqual(first, "#!/usr/bin/python3 -I")
+
+
 if __name__ == "__main__":
     unittest.main()

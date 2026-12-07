@@ -209,6 +209,7 @@ class EarlyUnit(unittest.TestCase):
     def test_unfinished_apply_is_said_in_the_journal(self):
         self.run_command(rollback=True)
         self.assertIn("fw-early", self.last_stderr)
+        self.assertIn("прошлый подтверждённый снимок", self.last_stderr)
 
     def test_bad_snapshot_is_said_in_the_journal_and_exits_cleanly(self):
         code, calls = self.run_command(bad=True)
@@ -221,8 +222,11 @@ class EarlyUnit(unittest.TestCase):
     def test_nothing_happens_without_a_snapshot(self):
         self.assertEqual(self.run_command(snapshot=False)[1], [])
 
-    def test_unfinished_apply_is_left_to_the_updater(self):
-        self.assertEqual(self.run_command(rollback=True)[1], [])
+    def test_unfinished_apply_loads_the_previous_confirmed_snapshot(self):
+        # Н7: до подтверждения fw.nft прежний; после перезагрузки сервер не остаётся без правил.
+        code, calls = self.run_command(rollback=True)
+        self.assertEqual(code, 0)
+        self.assertTrue(any(c.startswith("-f ") for c in calls), calls)
 
     def test_already_loaded_rules_are_not_reloaded(self):
         self.assertFalse(any(c.startswith("-f ") for c in self.run_command(loaded=True)[1]))

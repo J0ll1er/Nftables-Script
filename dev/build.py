@@ -6712,6 +6712,56 @@ menu = replace_once(menu, r'''    if timer_active:
     lines.append("echo 'Прежняя установка восстановлена.'")''', "1.11.1 р4: restore.sh запускает сторож")
 
 
+# ---- 1.11.1: аудит, раунд 4, часть 3 (Н18, Н2)
+
+# Н18: меню запускается в изолированном режиме: ни PYTHONPATH, ни файлы рядом со скриптом не подмешивают чужой код.
+menu = replace_once(menu, '#!/usr/bin/python3\nimport concurrent.futures', '#!/usr/bin/python3 -I\nimport concurrent.futures', "1.11.1 р4: fw-menu в изолированном режиме")
+
+# Н2: откат возвращает настройки к подтверждённым, но ручные правки не пропадают молча: перезаписанные файлы уходят в копию.
+menu = replace_once(menu, r'''def restore_settings(source):
+    changed = []
+''', r'''def keep_overwritten(path, name, holder):
+    """Кладёт копию файла, который откат сейчас заменит или удалит, в .rolled-back-<время>."""
+    if holder.get("dir") is None:
+        holder["dir"] = DIRECTORY / (".rolled-back-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+        holder["dir"].mkdir(mode=0o700, exist_ok=True)
+    shutil.copy2(path, holder["dir"] / name)
+
+
+def prune_rolled_back(keep=5):
+    old = sorted(item for item in DIRECTORY.glob(".rolled-back-*") if item.is_dir() and not item.is_symlink())
+    for item in old[:-keep]:
+        shutil.rmtree(item, ignore_errors=True)
+
+
+def restore_settings(source):
+    changed = []
+    holder = {"dir": None}
+''', "1.11.1 р4: копия перезаписанных откатом файлов, помощники")
+menu = replace_once(menu, r'''            if not path.is_file() or path.read_bytes() != saved.read_bytes():
+                path.parent.mkdir(parents=True, exist_ok=True)''', r'''            if not path.is_file() or path.read_bytes() != saved.read_bytes():
+                if path.is_file():
+                    with contextlib.suppress(OSError):
+                        keep_overwritten(path, name, holder)
+                path.parent.mkdir(parents=True, exist_ok=True)''', "1.11.1 р4: копия перед заменой файла настроек")
+menu = replace_once(menu, r'''        elif path.exists():
+            path.unlink()
+            changed.append(str(path) + " (удалён)")
+    return changed
+''', r'''        elif path.exists():
+            if path.is_file():
+                with contextlib.suppress(OSError):
+                    keep_overwritten(path, name, holder)
+            path.unlink()
+            changed.append(str(path) + " (удалён)")
+    if holder["dir"] is not None:
+        print(f"Твои правки до отката сохранены в {holder['dir']}.")
+        with contextlib.suppress(OSError):
+            prune_rolled_back()
+    return changed
+''', "1.11.1 р4: сообщение о копии и чистка старых")
+
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):
@@ -7053,6 +7103,15 @@ new_text = replace_once(new_text, '''  if [ "$enable_lan" = да ]; then lan_def
 new_text = replace_once(new_text, '''  да|yes|y|1) blocklist_ssh=да ;;
   нет|no|n|0) blocklist_ssh=нет ;;''', '''  да|Да|ДА|yes|Yes|YES|y|Y|1) blocklist_ssh=да ;;
   нет|Нет|НЕТ|no|No|NO|n|N|0) blocklist_ssh=нет ;;''', "1.11.1 р4: установщик, blocklist понимает «Да»")
+
+# Н7: перезагрузка во время неподтверждённого применения. fw.nft до подтверждения остаётся прежним (новый лежит в fw.nft.pending),
+# поэтому ранняя загрузка берёт его, а не оставляет сервер без правил до сети.
+new_text = replace_once(new_text, '''идёт неподтверждённое применение правил, загрузку берёт на себя обновление" >&2; exit 0;; esac; done;''',
+                        '''идёт неподтверждённое применение правил, грузится прошлый подтверждённый снимок" >&2;; esac; done;''', "1.11.1 р4: fw-early грузит прошлый снимок")
+new_text = replace_once(new_text, '''# Пропускает загрузку, если автообновление выключено вручную, нет снимка, идёт незавершённое применение
+# или правила уже загружены. Битый снимок не загружается и загрузку системы не ломает.''', '''# Пропускает загрузку, если автообновление выключено вручную, нет снимка или правила уже загружены.
+# При незавершённом применении грузит прошлый подтверждённый снимок (новый лежит отдельно до подтверждения).
+# Битый снимок не загружается и загрузку системы не ломает.''', "1.11.1 р4: fw-early, комментарий")
 
 new_hashes = {}
 for key, marker in (("update", "FW_UPDATER_FILE"), ("menu", "FW_MENU_FILE"), ("seed", "FW_SEED_FILE")):

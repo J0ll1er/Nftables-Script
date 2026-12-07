@@ -1300,7 +1300,7 @@ if [ "$PENDING" = 1 ]; then verdict "правила загружены и жду
 FW_UPDATER_FILE
 
 cat > "$stage/fw-menu" <<'FW_MENU_FILE'
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 import concurrent.futures
 import contextlib
 import io
@@ -3532,8 +3532,23 @@ def save_settings(destination):
     (destination / ".complete").write_text("1\n")
 
 
+def keep_overwritten(path, name, holder):
+    """Кладёт копию файла, который откат сейчас заменит или удалит, в .rolled-back-<время>."""
+    if holder.get("dir") is None:
+        holder["dir"] = DIRECTORY / (".rolled-back-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+        holder["dir"].mkdir(mode=0o700, exist_ok=True)
+    shutil.copy2(path, holder["dir"] / name)
+
+
+def prune_rolled_back(keep=5):
+    old = sorted(item for item in DIRECTORY.glob(".rolled-back-*") if item.is_dir() and not item.is_symlink())
+    for item in old[:-keep]:
+        shutil.rmtree(item, ignore_errors=True)
+
+
 def restore_settings(source):
     changed = []
+    holder = {"dir": None}
     # Копия без метки (нет каталога, оборвана запись, состояние от старой версии)
     # не говорит, каких файлов не было: в этом случае настройки не трогаем.
     if not (source / ".complete").is_file():
@@ -3543,6 +3558,9 @@ def restore_settings(source):
         saved = source / name
         if saved.is_file():
             if not path.is_file() or path.read_bytes() != saved.read_bytes():
+                if path.is_file():
+                    with contextlib.suppress(OSError):
+                        keep_overwritten(path, name, holder)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 fd, temp = tempfile.mkstemp(prefix=".fw-restore-", dir=path.parent)
                 os.close(fd)
@@ -3553,8 +3571,15 @@ def restore_settings(source):
                     Path(temp).unlink(missing_ok=True)
                 changed.append(str(path))
         elif path.exists():
+            if path.is_file():
+                with contextlib.suppress(OSError):
+                    keep_overwritten(path, name, holder)
             path.unlink()
             changed.append(str(path) + " (удалён)")
+    if holder["dir"] is not None:
+        print(f"Твои правки до отката сохранены в {holder['dir']}.")
+        with contextlib.suppress(OSError):
+            prune_rolled_back()
     return changed
 
 
@@ -8168,9 +8193,10 @@ Type=oneshot
 RemainAfterExit=yes
 # У oneshot по умолчанию таймаута нет: при зависании загрузка сети ждала бы вечно. Через 3 минуты служба снимается, система грузится дальше.
 TimeoutStartSec=180
-# Пропускает загрузку, если автообновление выключено вручную, нет снимка, идёт незавершённое применение
-# или правила уже загружены. Битый снимок не загружается и загрузку системы не ломает.
-ExecStart=-/bin/sh -c 'systemctl is-enabled --quiet fw-update.timer || exit 0; [ -s /opt/fw/fw.nft ] || exit 0; for s in /opt/fw/.rollback-*; do [ -d "$$s" ] || continue; case "$${s##*/.rollback-}" in *[!0-9a-f]*) continue;; ????????????????????????????????) echo "fw-early: идёт неподтверждённое применение правил, загрузку берёт на себя обновление" >&2; exit 0;; esac; done; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; /usr/sbin/nft -c -f /opt/fw/fw.nft && /usr/sbin/nft -f /opt/fw/fw.nft && { grep -q -- --blocklist-cache /opt/fw/update-fw.sh 2>/dev/null && /opt/fw/update-fw.sh --blocklist-cache; true; } || echo "fw-early: правила не загружены (fw.nft не прошёл проверку или не применился), их загрузит обновление" >&2'
+# Пропускает загрузку, если автообновление выключено вручную, нет снимка или правила уже загружены.
+# При незавершённом применении грузит прошлый подтверждённый снимок (новый лежит отдельно до подтверждения).
+# Битый снимок не загружается и загрузку системы не ломает.
+ExecStart=-/bin/sh -c 'systemctl is-enabled --quiet fw-update.timer || exit 0; [ -s /opt/fw/fw.nft ] || exit 0; for s in /opt/fw/.rollback-*; do [ -d "$$s" ] || continue; case "$${s##*/.rollback-}" in *[!0-9a-f]*) continue;; ????????????????????????????????) echo "fw-early: идёт неподтверждённое применение правил, грузится прошлый подтверждённый снимок" >&2;; esac; done; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; /usr/sbin/nft -c -f /opt/fw/fw.nft && /usr/sbin/nft -f /opt/fw/fw.nft && { grep -q -- --blocklist-cache /opt/fw/update-fw.sh 2>/dev/null && /opt/fw/update-fw.sh --blocklist-cache; true; } || echo "fw-early: правила не загружены (fw.nft не прошёл проверку или не применился), их загрузит обновление" >&2'
 
 [Install]
 WantedBy=multi-user.target
@@ -8203,7 +8229,7 @@ FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
     'e92358b9e74420a33c39e5b55fccce4d3ef972391cd4c60412867b1adae2ef4a' "$stage/update-fw.sh" \
-    'de322ae8f148eb9f01dbb385bb761939ff6fa99b92abb086cd785f6a41031571' "$stage/fw-menu" \
+    '0ad6e23636220846134853bcdd62d632d0eb6c87d6934bc6ea1fbe4a35edfcd3' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

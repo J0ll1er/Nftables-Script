@@ -87,6 +87,10 @@ cat > "$stage/update-fw.sh" <<'FW_UPDATER_FILE'
 set -u
 # Окружение меню не должно подмешивать чужие модули в python3 обновлялки.
 unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT
+case "${1:-}" in
+  ""|--dry|--blocklist|--blocklist-cache|--watchdog) ;;
+  *) echo "Неизвестный аргумент: $1 (допустимы: --dry, --blocklist, --blocklist-cache, --watchdog)" >&2; exit 2 ;;
+esac
 DIR=/opt/fw
 CACHE=$DIR/fw.nft
 SCAN_CACHE=$DIR/scanner-cache
@@ -8203,7 +8207,7 @@ TimeoutStartSec=180
 # Пропускает загрузку, если автообновление выключено вручную, нет снимка или правила уже загружены.
 # При незавершённом применении грузит прошлый подтверждённый снимок (новый лежит отдельно до подтверждения).
 # Битый снимок не загружается и загрузку системы не ломает.
-ExecStart=-/bin/sh -c 'systemctl is-enabled --quiet fw-update.timer || exit 0; [ -s /opt/fw/fw.nft ] || exit 0; for s in /opt/fw/.rollback-*; do [ -d "$$s" ] || continue; case "$${s##*/.rollback-}" in *[!0-9a-f]*) continue;; ????????????????????????????????) echo "fw-early: идёт неподтверждённое применение правил, грузится прошлый подтверждённый снимок" >&2;; esac; done; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; /usr/sbin/nft -c -f /opt/fw/fw.nft && /usr/sbin/nft -f /opt/fw/fw.nft && { grep -q -- --blocklist-cache /opt/fw/update-fw.sh 2>/dev/null && /opt/fw/update-fw.sh --blocklist-cache; true; } || echo "fw-early: правила не загружены (fw.nft не прошёл проверку или не применился), их загрузит обновление" >&2'
+ExecStart=-/bin/sh -c 'systemctl is-enabled --quiet fw-update.timer || exit 0; [ -s /opt/fw/fw.nft ] || exit 0; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; for s in /opt/fw/.rollback-*; do [ -d "$$s" ] || continue; case "$${s##*/.rollback-}" in *[!0-9a-f]*) continue;; ????????????????????????????????) echo "fw-early: идёт неподтверждённое применение правил, грузится прошлый подтверждённый снимок" >&2;; esac; done; /usr/sbin/nft -c -f /opt/fw/fw.nft && /usr/sbin/nft -f /opt/fw/fw.nft && { grep -q -- --blocklist-cache /opt/fw/update-fw.sh 2>/dev/null && /opt/fw/update-fw.sh --blocklist-cache; true; } || echo "fw-early: правила не загружены (fw.nft не прошёл проверку или не применился), их загрузит обновление" >&2'
 
 [Install]
 WantedBy=multi-user.target
@@ -8235,7 +8239,7 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '926c41f9a4ad4d761c4134a31325974d286917f9fe2b77f51872e448190a9957' "$stage/update-fw.sh" \
+    'e537040f9e24056ac3860f68c7773d2c9ea2a262187064532b4ca2168192597b' "$stage/update-fw.sh" \
     'bfcf74f0e5a97797f040c5d51d97c599345be9f07fdf6202248b4143d9688b31' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2

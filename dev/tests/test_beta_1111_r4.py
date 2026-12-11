@@ -239,6 +239,27 @@ class UpdaterEnvironment(unittest.TestCase):
             self.assertFalse(marker.exists(), out[-400:])
 
 
+class UpdaterArguments(unittest.TestCase):
+    def test_unknown_argument_is_refused_before_anything_runs(self):
+        result = subprocess.run(["bash", str(ROOT / "build" / "update-fw.sh"), "--check"], text=True, capture_output=True, cwd=ROOT)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Неизвестный аргумент: --check", result.stderr)
+
+    def test_known_arguments_are_listed(self):
+        head = (ROOT / "build" / "update-fw.sh").read_text()[:900]
+        for argument in ("--dry", "--blocklist", "--blocklist-cache", "--watchdog"):
+            self.assertIn(argument, head)
+
+
+class EarlyUnitOrder(unittest.TestCase):
+    def test_loaded_table_check_comes_before_the_snapshot_message(self):
+        text = (ROOT.parent / "fw-install.sh").read_text()
+        start = text.index("ExecStart=-/bin/sh -c 'systemctl is-enabled --quiet fw-update.timer")
+        line = text[start:text.index("\n", start)]
+        self.assertLess(line.index("nft list chain inet fw input"), line.index("грузится прошлый подтверждённый снимок"))
+        self.assertEqual(line.count("nft list chain inet fw input"), 1)
+
+
 class CtrlCDuringApply(unittest.TestCase):
     """Н5: Ctrl+C на вопросе подтверждения — отмена с откатом, а не «ошибка» с пустым текстом."""
     TOKEN = "e" * 32

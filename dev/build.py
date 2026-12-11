@@ -6804,6 +6804,17 @@ menu = replace_once(menu, r'''                if regular and info.st_size <= SSH
 upd = replace_once(upd, '#!/bin/bash\nset -u\n', '#!/bin/bash\nset -u\n# Окружение меню не должно подмешивать чужие модули в python3 обновлялки.\nunset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT\n', "1.11.1 р4д2: сброс PYTHON* в update-fw.sh")
 
 
+# ---- 1.11.1: по отчёту агента, день 3 (незнакомый аргумент update-fw.sh, порядок в fw-early)
+
+# Опечатка вроде «--dyr» раньше молча запускала полное применение без подтверждения.
+upd = replace_once(upd, 'unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT\n', '''unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT
+case "${1:-}" in
+  ""|--dry|--blocklist|--blocklist-cache|--watchdog) ;;
+  *) echo "Неизвестный аргумент: $1 (допустимы: --dry, --blocklist, --blocklist-cache, --watchdog)" >&2; exit 2 ;;
+esac
+''', "1.11.1 р4д3: update-fw.sh не принимает незнакомые аргументы")
+
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):
@@ -7154,6 +7165,12 @@ new_text = replace_once(new_text, '''# Пропускает загрузку, е
 # или правила уже загружены. Битый снимок не загружается и загрузку системы не ломает.''', '''# Пропускает загрузку, если автообновление выключено вручную, нет снимка или правила уже загружены.
 # При незавершённом применении грузит прошлый подтверждённый снимок (новый лежит отдельно до подтверждения).
 # Битый снимок не загружается и загрузку системы не ломает.''', "1.11.1 р4: fw-early, комментарий")
+
+# fw-early: если таблица уже загружена, про «грузится прошлый снимок» не пишет.
+new_text = replace_once(new_text, '''[ -s /opt/fw/fw.nft ] || exit 0; for s in /opt/fw/.rollback-*;''',
+                        '''[ -s /opt/fw/fw.nft ] || exit 0; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; for s in /opt/fw/.rollback-*;''', "1.11.1 р4д3: fw-early, проверка загруженной таблицы раньше сообщения")
+new_text = replace_once(new_text, '''; esac; done; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; /usr/sbin/nft -c -f''',
+                        '''; esac; done; /usr/sbin/nft -c -f''', "1.11.1 р4д3: fw-early, убран повторный вызов проверки")
 
 new_hashes = {}
 for key, marker in (("update", "FW_UPDATER_FILE"), ("menu", "FW_MENU_FILE"), ("seed", "FW_SEED_FILE")):

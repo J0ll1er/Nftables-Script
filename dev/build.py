@@ -6796,6 +6796,14 @@ upd = replace_once(upd, r'''  conf_error=$(bash -n "$DIR/local.conf" 2>&1) || fa
 ''', "1.11.1 р4д1: чтение local.conf без сообщений об ошибках")
 
 
+# ---- 1.11.1: по отчёту агента, день 2 (жёсткая ссылка в ~/.fw-key, PYTHONPATH в обновлялке)
+
+menu = replace_once(menu, r'''                if regular and info.st_size <= SSH_FILE_LIMIT:''',
+                    r'''                if regular and info.st_nlink == 1 and info.st_size <= SSH_FILE_LIMIT:  # жёсткая ссылка на чужой файл не затирается''',
+                    "1.11.1 р4д2: жёсткая ссылка на чужой файл")
+upd = replace_once(upd, '#!/bin/bash\nset -u\n', '#!/bin/bash\nset -u\n# Окружение меню не должно подмешивать чужие модули в python3 обновлялки.\nunset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT\n', "1.11.1 р4д2: сброс PYTHON* в update-fw.sh")
+
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):

@@ -85,6 +85,8 @@ trap 'rm -rf -- "$stage"' EXIT
 cat > "$stage/update-fw.sh" <<'FW_UPDATER_FILE'
 #!/bin/bash
 set -u
+# Окружение меню не должно подмешивать чужие модули в python3 обновлялки.
+unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT
 DIR=/opt/fw
 CACHE=$DIR/fw.nft
 SCAN_CACHE=$DIR/scanner-cache
@@ -4393,7 +4395,7 @@ def wipe_ssh_private(item):
             try:
                 info = os.fstat(descriptor)
                 regular = stat.S_ISREG(info.st_mode)
-                if regular and info.st_size <= SSH_FILE_LIMIT:  # настоящий ключ — килобайты; огромный файл не затираем целиком
+                if regular and info.st_nlink == 1 and info.st_size <= SSH_FILE_LIMIT:  # жёсткая ссылка на чужой файл не затирается  # настоящий ключ — килобайты; огромный файл не затираем целиком
                     os.write(descriptor, os.urandom(info.st_size))
                     os.fsync(descriptor)
             except OSError:
@@ -8233,8 +8235,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    'f3aee84a37693fe0ebb008c7c9c85ad00ab06aeb9bab204a52bb48c4e8b0984b' "$stage/update-fw.sh" \
-    'de2f996d0662f41ccb7d18813a03415b7d65f018807385078b5dbfc0eb4f0902' "$stage/fw-menu" \
+    '926c41f9a4ad4d761c4134a31325974d286917f9fe2b77f51872e448190a9957' "$stage/update-fw.sh" \
+    'bfcf74f0e5a97797f040c5d51d97c599345be9f07fdf6202248b4143d9688b31' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

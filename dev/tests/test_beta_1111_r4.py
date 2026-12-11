@@ -210,6 +210,34 @@ class WipeOnlyOwnKeys(unittest.TestCase):
         self.menu.wipe_ssh_private({"user": "fwtest", "file": str(key)})
         self.assertFalse(key.exists())
 
+    def test_hardlink_to_a_foreign_file_is_not_overwritten(self):
+        victim = self.tmp / "victim.txt"
+        victim.write_text("IMPORTANT DATA\n")
+        os.chmod(victim, 0o666)
+        link = self.home / ".fw-key" / "fw-key-20261211-2300.pem"
+        os.link(victim, link)
+        self.menu.wipe_ssh_private({"user": "fwtest", "file": str(link)})
+        self.assertEqual(victim.read_text(), "IMPORTANT DATA\n")
+        self.assertFalse(link.exists())
+
+
+class UpdaterEnvironment(unittest.TestCase):
+    """Обновлялка не берёт PYTHONPATH из окружения меню."""
+
+    def test_python_variables_are_dropped(self):
+        text = (ROOT / "build" / "update-fw.sh").read_text()
+        head = text.splitlines()[:5]
+        self.assertIn("unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT", "\n".join(head))
+
+    def test_planted_module_does_not_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            evil = Path(tmp) / "evil"
+            evil.mkdir()
+            marker = Path(tmp) / "marker"
+            (evil / "ipaddress.py").write_text(f"open({str(marker)!r}, 'w').write('x')\nraise ImportError\n")
+            out = run_updater("r4_pythonpath", PYTHONPATH=str(evil))
+            self.assertFalse(marker.exists(), out[-400:])
+
 
 class CtrlCDuringApply(unittest.TestCase):
     """Н5: Ctrl+C на вопросе подтверждения — отмена с откатом, а не «ошибка» с пустым текстом."""

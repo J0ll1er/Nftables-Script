@@ -306,6 +306,32 @@ class DayFourFindings(unittest.TestCase):
         self.assertIn("FAKEFAKE", self.run_log(0, "", raises=FileNotFoundError())[0])
 
 
+class QuietCtrlC(unittest.TestCase):
+    LINE = "import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)"
+
+    def test_every_embedded_python_script_starts_with_the_quiet_exit(self):
+        lines = (ROOT / "build" / "update-fw.sh").read_text().split("\n")
+        starts = [number for number, line in enumerate(lines) if "python3 -I - " in line and "<<'" in line]
+        self.assertEqual(len(starts), 11)
+        for number in starts:
+            self.assertEqual(lines[number + 1], self.LINE, lines[number])
+
+    def test_ctrl_c_in_such_a_script_prints_no_traceback(self):
+        import signal
+        import time
+        code = self.LINE + "\nimport time\nprint('ready', flush=True)\ntime.sleep(10)\n"
+        process = subprocess.Popen(["python3", "-I", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        process.stdin.write(code)
+        process.stdin.close()
+        self.assertEqual(process.stdout.readline().strip(), "ready")
+        process.send_signal(signal.SIGINT)
+        error = process.stderr.read()
+        process.wait(timeout=5)
+        self.assertEqual(error, "")
+        self.assertEqual(process.returncode, -signal.SIGINT)
+
+
 class CtrlCDuringApply(unittest.TestCase):
     """Н5: Ctrl+C на вопросе подтверждения — отмена с откатом, а не «ошибка» с пустым текстом."""
     TOKEN = "e" * 32

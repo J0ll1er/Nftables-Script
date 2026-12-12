@@ -290,6 +290,7 @@ MAX_GEO_BYTES="${MAX_GEO_BYTES:-50000000}"; MAX_LIST_BYTES="${MAX_LIST_BYTES:-20
 [[ "$MAX_GEO_BYTES" =~ ^[1-9][0-9]{0,11}$ ]] || fail_keep "MAX_GEO_BYTES должен быть числом байт"
 [[ "$MAX_LIST_BYTES" =~ ^[1-9][0-9]{0,11}$ ]] || fail_keep "MAX_LIST_BYTES должен быть числом байт"
 python3 -I - "$MAX_GROWTH" "$MIN_KEEP" "$MAX_CACHE_DAYS" <<'PY' || fail_keep "неверные лимиты списков"
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 import math
 import sys
 try:
@@ -395,6 +396,7 @@ wide_finish() {
 # Без порогов отклоняется только сеть, покрывающая всё семейство адресов.
 normalize_scanners() {
   python3 -I - "$1" "$2" "${3:-1}" "${4:-1}" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 import ipaddress
 import os
 from pathlib import Path
@@ -459,6 +461,7 @@ PY
 cache_fresh() {
   [ -s "$1" ] || return 1
   if ! python3 -I - "$1" "$MAX_CACHE_DAYS" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 from pathlib import Path
 import sys, time
 path = Path(sys.argv[1])
@@ -473,6 +476,7 @@ growth_ok() {
   local fresh=$1 cache=$2 label=$3
   cache_fresh "$cache" || return 0
   if ! python3 -I - "$fresh" "$cache" "$MAX_GROWTH" "$MIN_KEEP" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 from pathlib import Path
 import sys
 import ipaddress
@@ -498,6 +502,7 @@ PY
 # Проверяет ответ и пишет анонсированные сети. Пустой файл — у ASN нет анонсов.
 asn_prefixes() {
   python3 -I - "$1" "$2" "$3" "$MIN_PREFIX4" "$MIN_PREFIX6" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 import ipaddress
 import json
 import os
@@ -566,6 +571,7 @@ dl() {
 fetch_blocklist() {
   dl "$MAX_LIST_BYTES" "$TMP/bl_raw" --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time 15 "$BLOCKLIST_URL" || return 1
   python3 -I - "$TMP/bl_raw" "$1" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 import ipaddress
 from pathlib import Path
 import sys
@@ -703,6 +709,7 @@ schedule_retry() {
 # Разбирает geoip.dat (protobuf GeoIPList) без сторонних утилит.
 unpack_geoip() {
   python3 -I - "$1" "$2" "$3" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 import ipaddress
 from pathlib import Path
 import sys
@@ -822,6 +829,7 @@ for url in "$ZKEEN_URL" $ZKEEN_MIRRORS; do
     continue
   fi
   if ! reason=$(python3 -I - "$TMP/ru4" "$TMP/ru6" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 import ipaddress
 from pathlib import Path
 import sys
@@ -850,6 +858,7 @@ if [ -s "$DIR/geo.count" ]; then
   previous=$(cat "$DIR/geo.count")
   [[ "$previous" =~ ^[0-9]+$ ]] && [ "$previous" -gt 0 ] || fail_keep "geo.count повреждён"
   python3 -I - "$n" "$previous" "$MAX_GROWTH" "$MIN_KEEP" <<'PY' || fail_keep "аномальное изменение числа RU IPv4 в геобазе ($previous → $n)"
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 import sys
 current, previous, growth, keep = map(float, sys.argv[1:])
 sys.exit(0 if keep * previous <= current <= growth * previous else 1)
@@ -943,6 +952,7 @@ ddns_resolve() {
   : > "$TMP/ddns_ips"
   grep -qE '[A-Za-z]' "$names" || return 0
   if ! out=$(timeout 60 python3 -I - "$names" "$DIR/ddns-cache.txt" "$TMP/ddns_ips" "$DRY" "$DDNS_CACHE_HOURS" <<'PY_DDNS'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 import ipaddress
 import re
 import socket
@@ -1040,6 +1050,7 @@ ddns_resolve
 printf '%s\n' "$LAN_ALLOW" | tr ' ,' '\n\n' > "$TMP/lan_raw"
 { cat "$TMP/lan_raw" "$TMP/ddns_ips"; debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null; } > "$TMP/protected_raw"
 if ! removed=$(python3 -I - "$TMP/scan_normalized" "$TMP/protected_raw" 2>"$TMP/overlap.err" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 import ipaddress
 from pathlib import Path
 import re
@@ -8243,7 +8254,7 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '10b7b9a000b3b23760965910685c72e31e06b218ce4a29b1b0ec339f47c3575e' "$stage/update-fw.sh" \
+    'e57111a9dd66c0803af87a76e92ce7fd6df80e517eb72390d60de638640f0f2e' "$stage/update-fw.sh" \
     '988f32855480ea52aae00e41e188d30886099757b18c7665cea772f4d9517f99' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2

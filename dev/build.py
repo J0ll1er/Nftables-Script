@@ -6843,6 +6843,18 @@ menu = replace_once(menu, r'''    out = probe_output("journalctl", "--no-pager",
 ''', "1.11.1 р4д4: файл журнала только если journald недоступен")
 
 
+# Ctrl+C во время работы встроенного python-скрипта: молчаливый выход вместо текста Traceback (отмена и откат работают и так).
+_sigint_line = "import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)"
+_lines, _count = [], 0
+for _line in upd.split("\n"):
+    _lines.append(_line)
+    if "python3 -I - " in _line and "<<'" in _line:
+        _lines.append(_sigint_line)
+        _count += 1
+assert _count == 11, _count
+upd = "\n".join(_lines)
+
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):

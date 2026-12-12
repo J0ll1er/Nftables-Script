@@ -289,7 +289,7 @@ done
 MAX_GEO_BYTES="${MAX_GEO_BYTES:-50000000}"; MAX_LIST_BYTES="${MAX_LIST_BYTES:-20000000}"
 [[ "$MAX_GEO_BYTES" =~ ^[1-9][0-9]{0,11}$ ]] || fail_keep "MAX_GEO_BYTES должен быть числом байт"
 [[ "$MAX_LIST_BYTES" =~ ^[1-9][0-9]{0,11}$ ]] || fail_keep "MAX_LIST_BYTES должен быть числом байт"
-python3 - "$MAX_GROWTH" "$MIN_KEEP" "$MAX_CACHE_DAYS" <<'PY' || fail_keep "неверные лимиты списков"
+python3 -I - "$MAX_GROWTH" "$MIN_KEEP" "$MAX_CACHE_DAYS" <<'PY' || fail_keep "неверные лимиты списков"
 import math
 import sys
 try:
@@ -394,7 +394,7 @@ wide_finish() {
 # normalize_scanners ИСТОЧНИК НАЗНАЧЕНИЕ [МИН_ПРЕФИКС_V4 МИН_ПРЕФИКС_V6]
 # Без порогов отклоняется только сеть, покрывающая всё семейство адресов.
 normalize_scanners() {
-  python3 - "$1" "$2" "${3:-1}" "${4:-1}" <<'PY'
+  python3 -I - "$1" "$2" "${3:-1}" "${4:-1}" <<'PY'
 import ipaddress
 import os
 from pathlib import Path
@@ -458,7 +458,7 @@ PY
 # Отбирает только актуальный кэш и сравнивает размеры списков по числу строк.
 cache_fresh() {
   [ -s "$1" ] || return 1
-  if ! python3 - "$1" "$MAX_CACHE_DAYS" <<'PY'
+  if ! python3 -I - "$1" "$MAX_CACHE_DAYS" <<'PY'
 from pathlib import Path
 import sys, time
 path = Path(sys.argv[1])
@@ -472,7 +472,7 @@ PY
 growth_ok() {
   local fresh=$1 cache=$2 label=$3
   cache_fresh "$cache" || return 0
-  if ! python3 - "$fresh" "$cache" "$MAX_GROWTH" "$MIN_KEEP" <<'PY'
+  if ! python3 -I - "$fresh" "$cache" "$MAX_GROWTH" "$MIN_KEEP" <<'PY'
 from pathlib import Path
 import sys
 import ipaddress
@@ -497,7 +497,7 @@ PY
 # asn_prefixes ASN ОТВЕТ_RIPESTAT НАЗНАЧЕНИЕ
 # Проверяет ответ и пишет анонсированные сети. Пустой файл — у ASN нет анонсов.
 asn_prefixes() {
-  python3 - "$1" "$2" "$3" "$MIN_PREFIX4" "$MIN_PREFIX6" <<'PY'
+  python3 -I - "$1" "$2" "$3" "$MIN_PREFIX4" "$MIN_PREFIX6" <<'PY'
 import ipaddress
 import json
 import os
@@ -565,7 +565,7 @@ dl() {
 # blocklist.de: скачивание и проверка. В список попадают только отдельные публичные адреса.
 fetch_blocklist() {
   dl "$MAX_LIST_BYTES" "$TMP/bl_raw" --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time 15 "$BLOCKLIST_URL" || return 1
-  python3 - "$TMP/bl_raw" "$1" <<'PY'
+  python3 -I - "$TMP/bl_raw" "$1" <<'PY'
 import ipaddress
 from pathlib import Path
 import sys
@@ -702,7 +702,7 @@ schedule_retry() {
 # unpack_geoip ФАЙЛ_DAT КАТЕГОРИЯ НАЗНАЧЕНИЕ
 # Разбирает geoip.dat (protobuf GeoIPList) без сторонних утилит.
 unpack_geoip() {
-  python3 - "$1" "$2" "$3" <<'PY'
+  python3 -I - "$1" "$2" "$3" <<'PY'
 import ipaddress
 from pathlib import Path
 import sys
@@ -821,7 +821,7 @@ for url in "$ZKEEN_URL" $ZKEEN_MIRRORS; do
     note "WARN: геобаза с ${url#https://} неполная: IPv4 $n (нужно от $MIN_RU), IPv6 $(wc -l < "$TMP/ru6")"
     continue
   fi
-  if ! reason=$(python3 - "$TMP/ru4" "$TMP/ru6" <<'PY'
+  if ! reason=$(python3 -I - "$TMP/ru4" "$TMP/ru6" <<'PY'
 import ipaddress
 from pathlib import Path
 import sys
@@ -849,7 +849,7 @@ fi
 if [ -s "$DIR/geo.count" ]; then
   previous=$(cat "$DIR/geo.count")
   [[ "$previous" =~ ^[0-9]+$ ]] && [ "$previous" -gt 0 ] || fail_keep "geo.count повреждён"
-  python3 - "$n" "$previous" "$MAX_GROWTH" "$MIN_KEEP" <<'PY' || fail_keep "аномальное изменение числа RU IPv4 в геобазе ($previous → $n)"
+  python3 -I - "$n" "$previous" "$MAX_GROWTH" "$MIN_KEEP" <<'PY' || fail_keep "аномальное изменение числа RU IPv4 в геобазе ($previous → $n)"
 import sys
 current, previous, growth, keep = map(float, sys.argv[1:])
 sys.exit(0 if keep * previous <= current <= growth * previous else 1)
@@ -942,7 +942,7 @@ ddns_resolve() {
   debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null > "$names"
   : > "$TMP/ddns_ips"
   grep -qE '[A-Za-z]' "$names" || return 0
-  if ! out=$(timeout 60 python3 - "$names" "$DIR/ddns-cache.txt" "$TMP/ddns_ips" "$DRY" "$DDNS_CACHE_HOURS" <<'PY_DDNS'
+  if ! out=$(timeout 60 python3 -I - "$names" "$DIR/ddns-cache.txt" "$TMP/ddns_ips" "$DRY" "$DDNS_CACHE_HOURS" <<'PY_DDNS'
 import ipaddress
 import re
 import socket
@@ -1039,7 +1039,7 @@ ddns_resolve
 # Исключить из внешних блокировок сети, которые затрагивают доверенные или LAN.
 printf '%s\n' "$LAN_ALLOW" | tr ' ,' '\n\n' > "$TMP/lan_raw"
 { cat "$TMP/lan_raw" "$TMP/ddns_ips"; debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null; } > "$TMP/protected_raw"
-if ! removed=$(python3 - "$TMP/scan_normalized" "$TMP/protected_raw" 2>"$TMP/overlap.err" <<'PY'
+if ! removed=$(python3 -I - "$TMP/scan_normalized" "$TMP/protected_raw" 2>"$TMP/overlap.err" <<'PY'
 import ipaddress
 from pathlib import Path
 import re
@@ -4413,10 +4413,14 @@ def wipe_ssh_private(item):
 
 
 def ssh_login_log(since):
-    out = probe_output("journalctl", "--no-pager", "-o", "cat", "--since", f"@{int(since)}",
-                       "-t", "sshd", "-t", "sshd-session", "-t", "ssh", timeout=15)
-    if out:
-        return out
+    try:
+        result = subprocess.run(["journalctl", "--no-pager", "-o", "cat", "--since", f"@{int(since)}",
+                                 "-t", "sshd", "-t", "sshd-session", "-t", "ssh", "_UID=0"],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    if result is not None and result.returncode == 0:
+        return result.stdout
     for name in ("/var/log/auth.log", "/var/log/secure"):
         try:
             return Path(name).read_text(encoding="utf-8", errors="replace")
@@ -8239,8 +8243,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    'e537040f9e24056ac3860f68c7773d2c9ea2a262187064532b4ca2168192597b' "$stage/update-fw.sh" \
-    'bfcf74f0e5a97797f040c5d51d97c599345be9f07fdf6202248b4143d9688b31' "$stage/fw-menu" \
+    '10b7b9a000b3b23760965910685c72e31e06b218ce4a29b1b0ec339f47c3575e' "$stage/update-fw.sh" \
+    '988f32855480ea52aae00e41e188d30886099757b18c7665cea772f4d9517f99' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

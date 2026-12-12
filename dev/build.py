@@ -6815,6 +6815,34 @@ esac
 ''', "1.11.1 р4д3: update-fw.sh не принимает незнакомые аргументы")
 
 
+# ---- 1.11.1: по отчёту агента, день 4 (модуль из текущего каталога, подделка записи о входе)
+
+# python3 - кладёт текущий каталог в sys.path: root, запустивший обновление из чужого каталога, выполнил бы оттуда ipaddress.py.
+assert upd.count("python3 - ") == 11, upd.count("python3 - ")
+upd = upd.replace("python3 - ", "python3 -I - ")
+
+# Журнал входов читаем только от root: настоящие «Accepted» пишет sshd с _UID=0, подделку через logger может записать любой.
+menu = replace_once(menu, r'''"-t", "sshd", "-t", "sshd-session", "-t", "ssh", timeout=15)''',
+                    r'''"-t", "sshd", "-t", "sshd-session", "-t", "ssh", "_UID=0", timeout=15)''', "1.11.1 р4д4: журнал входов только от root")
+
+
+# Журнал файла (auth.log, secure) читаем только если journald недоступен: пустой ответ journalctl — это «входов не было»,
+# а не повод читать файл, куда любой пользователь может дописать строку через logger.
+menu = replace_once(menu, r'''    out = probe_output("journalctl", "--no-pager", "-o", "cat", "--since", f"@{int(since)}",
+                       "-t", "sshd", "-t", "sshd-session", "-t", "ssh", "_UID=0", timeout=15)
+    if out:
+        return out
+''', r'''    try:
+        result = subprocess.run(["journalctl", "--no-pager", "-o", "cat", "--since", f"@{int(since)}",
+                                 "-t", "sshd", "-t", "sshd-session", "-t", "ssh", "_UID=0"],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    if result is not None and result.returncode == 0:
+        return result.stdout
+''', "1.11.1 р4д4: файл журнала только если journald недоступен")
+
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):

@@ -28,8 +28,8 @@ def load_menu():
     return menu
 
 
-def run_updater(name, **env):
-    result = subprocess.run(["bash", str(ROOT / "tests/run_updater.sh"), name, "--dry"], cwd=ROOT,
+def run_updater(name, cwd=None, **env):
+    result = subprocess.run(["bash", str(ROOT / "tests/run_updater.sh"), name, "--dry"], cwd=cwd or ROOT,
                             env={**os.environ, **env}, text=True, capture_output=True)
     return result.stdout + result.stderr
 
@@ -258,6 +258,52 @@ class EarlyUnitOrder(unittest.TestCase):
         line = text[start:text.index("\n", start)]
         self.assertLess(line.index("nft list chain inet fw input"), line.index("грузится прошлый подтверждённый снимок"))
         self.assertEqual(line.count("nft list chain inet fw input"), 1)
+
+
+class DayFourFindings(unittest.TestCase):
+    def test_module_in_the_current_directory_does_not_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            evil = Path(tmp) / "evil"
+            evil.mkdir()
+            marker = Path(tmp) / "marker"
+            (evil / "ipaddress.py").write_text(f"open({str(marker)!r}, 'w').write('x')\nraise ImportError\n")
+            out = run_updater("r4_cwd_module", cwd=evil)
+            self.assertFalse(marker.exists(), out[-400:])
+            self.assertIn("ИТОГ: ВСЁ В ПОРЯДКЕ", out)
+
+    def test_every_python_call_in_the_updater_is_isolated(self):
+        text = (ROOT / "build" / "update-fw.sh").read_text()
+        self.assertNotIn("python3 - ", text)
+        self.assertEqual(text.count("python3 -I - "), 11)
+
+    FORGED = "sshd[1]: Accepted publickey for root from 203.0.113.9 port 22 ssh2: ED25519 SHA256:FAKEFAKE\n"
+
+    def run_log(self, returncode, stdout, raises=None):
+        menu = load_menu()
+        seen = []
+
+        def fake_run(command, *args, **kwargs):
+            seen.append(command)
+            if raises:
+                raise raises
+            return mock.Mock(returncode=returncode, stdout=stdout)
+        with mock.patch("subprocess.run", fake_run), mock.patch("pathlib.Path.read_text", return_value=self.FORGED):
+            return menu.ssh_login_log(0), seen
+
+    def test_login_journal_is_read_only_from_root(self):
+        text, seen = self.run_log(0, "line")
+        self.assertEqual(text, "line")
+        self.assertIn("_UID=0", seen[0])
+        self.assertIn("sshd", seen[0])
+
+    def test_empty_journal_does_not_fall_back_to_a_writable_log_file(self):
+        text, _ = self.run_log(0, "")
+        self.assertEqual(text, "")
+        self.assertNotIn("FAKEFAKE", text)
+
+    def test_file_log_is_used_only_when_journald_is_unavailable(self):
+        self.assertIn("FAKEFAKE", self.run_log(1, "")[0])
+        self.assertIn("FAKEFAKE", self.run_log(0, "", raises=FileNotFoundError())[0])
 
 
 class CtrlCDuringApply(unittest.TestCase):

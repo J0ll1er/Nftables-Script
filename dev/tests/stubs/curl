@@ -18,7 +18,12 @@ case "$url" in
     echo x >> "$STUB_DIR/ripe_calls"
     if [ "${SCEN_RIPE:-ok}" = down ]; then echo "curl: (28) Operation timed out" >&2; exit 28; fi
     asn=${url##*resource=AS}
-    printf '{"status":"ok","data":{"resource":"%s","prefixes":[{"prefix":"203.0.%s.0/24"}]}}' "$asn" "$((asn % 200))" | emit ;;
+    if [ -n "${SCEN_RIPE_PREFIXES:-}" ]; then
+      list=""; for prefix in $SCEN_RIPE_PREFIXES; do list="$list${list:+,}{\"prefix\":\"$prefix\"}"; done
+      printf '{"status":"ok","data":{"resource":"%s","prefixes":[%s]}}' "$asn" "$list" | emit
+    else
+      printf '{"status":"ok","data":{"resource":"%s","prefixes":[{"prefix":"203.0.%s.0/24"}]}}' "$asn" "$((asn % 200))" | emit
+    fi ;;
   *ipverse/as-ip-blocks*)
     echo x >> "$STUB_DIR/ipverse_calls"
     if [ "${SCEN_IPVERSE:-ok}" = down ]; then echo "curl: ipverse down" >&2; exit 22; fi

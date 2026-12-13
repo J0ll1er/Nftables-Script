@@ -26,6 +26,8 @@ printf 'AS61280\nAS34500\n' > "$T/fw/asn.txt"
 [ -z "${TEST_WIDE_OK:-}" ] || printf '%s\n' "$TEST_WIDE_OK" > "$T/fw/wide-ok.txt"
 [ -z "${TEST_TRUSTED:-}" ] || printf '%s\n' "$TEST_TRUSTED" >> "$T/fw/trusted.txt"
 [ -z "${TEST_EXTRA:-}" ] || printf '%s\n' "$TEST_EXTRA" > "$T/fw/extra.txt"
+# TEST_GEO_ADDRS="число": прошлое подтверждённое число адресов геобазы (файл geo.addrs).
+[ -z "${TEST_GEO_ADDRS:-}" ] || printf '%s\n' "$TEST_GEO_ADDRS" > "$T/fw/geo.addrs"
 [ -z "${TEST_ASN_TEXT:-}" ] || printf '%s\n' "$TEST_ASN_TEXT" > "$T/fw/asn.txt"
 # TEST_DDNS_CACHE="имя IP": кэш DDNS со свежей отметкой времени (нужен, когда DNS имени не знает).
 [ -z "${TEST_DDNS_CACHE:-}" ] || printf '%s %s\n' "$TEST_DDNS_CACHE" "$(date +%s)" > "$T/fw/ddns-cache.txt"

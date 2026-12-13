@@ -6855,6 +6855,200 @@ assert _count == 11, _count
 upd = "\n".join(_lines)
 
 
+# ---- 1.11.1: по отчёту агента, день 5 (запуск установщика из меню, RecursionError, ИТОГ без управляющих символов,
+#      точность таймеров отката, SSH-порт в API_PORTS и диапазоны в GEO_PORTS, геобаза и ASN по размеру, три версии в списке отката)
+
+def replace_after(source, anchor, old, new, label):
+    """Замена первого old после единственного anchor: для одинаковых строк в разных местах файла."""
+    assert source.count(anchor) == 1, (label, "якорь", source.count(anchor))
+    start = source.index(anchor)
+    position = source.index(old, start)
+    assert position - start < 1500, (label, position - start)
+    return source[:position] + new + source[position + len(old):]
+
+
+# Установщик из самообновления меню запускался в каталоге, где открыто меню: там мог лежать чужой ipaddress.py.
+menu = replace_once(menu, '''        result = subprocess.run(["bash", str(path)], stdin=subprocess.DEVNULL, check=False)''',
+                    '''        result = subprocess.run(["bash", str(path)], stdin=subprocess.DEVNULL, cwd="/", check=False)''',
+                    "1.11.1 д5: установщик из меню запускается из /")
+
+
+# Очень глубокий JSON (файл или ответ чужого сервера) даёт RecursionError: это не ValueError, меню падало с Traceback.
+menu = replace_after(menu, 'data = json.loads(SSH_KEYS_FILE.read_text(encoding="utf-8"))',
+                     "    except (OSError, ValueError):", "    except (OSError, ValueError, RecursionError):", "1.11.1 д5: ssh-keys.json")
+menu = replace_after(menu, 'asns = json.loads(text)["data"]["asns"]',
+                     "    except (ValueError, KeyError, IndexError, TypeError):",
+                     "    except (ValueError, KeyError, IndexError, TypeError, RecursionError):", "1.11.1 д5: владелец ASN")
+menu = replace_after(menu, 'for item in json.loads(text)["data"]["records"][0]:',
+                     "    except (ValueError, KeyError, IndexError, TypeError):",
+                     "    except (ValueError, KeyError, IndexError, TypeError, RecursionError):", "1.11.1 д5: whois")
+menu = replace_after(menu, '        data = json.loads(text)\n        if not isinstance(data, dict):',
+                     "    except (ValueError, KeyError, IndexError, TypeError, AttributeError):",
+                     "    except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):", "1.11.1 д5: RDAP")
+menu = replace_after(menu, '        loaded = json.loads(path.read_text(encoding="utf-8"))\n        if isinstance(loaded, dict):',
+                     "    except (OSError, ValueError):", "    except (OSError, ValueError, RecursionError):", "1.11.1 д5: кэш владельцев (чтение)")
+menu = replace_after(menu, '                loaded = json.loads(path.read_text(encoding="utf-8"))\n                cache = loaded if isinstance(loaded, dict) else cache',
+                     "            except (OSError, ValueError):", "            except (OSError, ValueError, RecursionError):", "1.11.1 д5: кэш владельцев (запись)")
+menu = replace_after(menu, "            container = json.loads(line)",
+                     "        except ValueError:", "        except (ValueError, RecursionError):", "1.11.1 д5: контейнеры")
+upd = replace_once(upd, '''except (OSError, AttributeError, KeyError, TypeError, ValueError) as error:
+    sys.exit(str(error) or "некорректный ответ RIPEstat")''', '''except (OSError, AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
+    sys.exit(str(error) or "некорректный ответ RIPEstat")''', "1.11.1 д5: ответ RIPEstat")
+
+
+# Итоговая строка печатала причину как есть: ESC и другие управляющие символы из списка доходили до терминала (в журнале их чистил note).
+upd = replace_once(upd, '''paint() {
+  if [ -t "${3:-1}" ] && [ -z "${NO_COLOR:-}" ]; then printf '\\033[%sm%s\\033[0m\\n' "$1" "$2"
+  else printf '%s\\n' "$2"; fi
+}''', '''paint() {
+  # В тексте бывает чужая строка (причина из списка или файла): управляющие символы убираем, как в note.
+  local text
+  text=$(printf '%s' "$2" | tr -d '\\000-\\010\\013-\\037\\177')
+  if [ -t "${3:-1}" ] && [ -z "${NO_COLOR:-}" ]; then printf '\\033[%sm%s\\033[0m\\n' "$1" "$text"
+  else printf '%s\\n' "$text"; fi
+}''', "1.11.1 д5: paint чистит управляющие символы")
+
+
+# Таймеры отката без AccuracySec=1s у systemd срабатывали с опозданием до минуты, а нужны они именно когда меню убито.
+menu = replace_once(menu, '''"--on-active=15min", str(MENU_FILE), "--rollback", token],''',
+                    '''"--timer-property=AccuracySec=1s", "--on-active=15min", str(MENU_FILE), "--rollback", token],''',
+                    "1.11.1 д5: точный таймер отката на 15 минут")
+menu = replace_once(menu, '''"--on-active=" + str(timeout) + "s", str(MENU_FILE), "--rollback", token],''',
+                    '''"--timer-property=AccuracySec=1s", "--on-active=" + str(timeout) + "s", str(MENU_FILE), "--rollback", token],''',
+                    "1.11.1 д5: точный таймер подтверждения")
+
+
+# SSH-порт в API_PORTS (api-lock стоит выше «доверенные пускать всегда») отрезал бы доверенные адреса вне API_ALLOW:
+# применение останавливается. Предупреждение про SSH-порт в GEO_PORTS понимает диапазоны и запятые («20-30», «22,443»).
+upd = replace_once(upd, '''geo_ports_now=$(printf '%s ' $GEO_PORTS)
+for ssh_port in $ssh_ports_now; do
+  case " $geo_ports_now" in
+    *" $ssh_port "*) note "WARN: порт SSH $ssh_port входит в GEO_PORTS — вход по SSH будет только из России и с доверенных адресов; если так не задумано, уберите порт из GEO_PORTS" ;;
+  esac
+done
+''', '''# port_listed ПОРТ СПИСОК: порт входит в список (через пробел или запятую, допускаются диапазоны 20-30).
+port_listed() {
+  local port=$1 token low high
+  local -a tokens
+  [[ "$port" =~ ^[0-9]{1,5}$ ]] || return 1
+  IFS=' ,' read -r -a tokens <<< "$2"
+  for token in ${tokens[@]+"${tokens[@]}"}; do
+    if [[ "$token" =~ ^[0-9]{1,5}$ ]]; then
+      [ "$token" -eq "$port" ] && return 0
+    elif [[ "$token" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
+      low=${BASH_REMATCH[1]}; high=${BASH_REMATCH[2]}
+      if [ "$port" -ge "$low" ] && [ "$port" -le "$high" ]; then return 0; fi
+    fi
+  done
+  return 1
+}
+for ssh_port in $ssh_ports_now; do
+  if port_listed "$ssh_port" "$GEO_PORTS"; then
+    note "WARN: порт SSH $ssh_port входит в GEO_PORTS — вход по SSH будет только из России и с доверенных адресов; если так не задумано, уберите порт из GEO_PORTS"
+  fi
+  if port_listed "$ssh_port" "$API_PORTS"; then
+    fail_keep "порт SSH $ssh_port входит в API_PORTS: вход по SSH останется только адресам из API_ALLOW, а доверенные адреса вне него потеряют доступ. Уберите порт SSH из API_PORTS"
+  fi
+done
+''', "1.11.1 д5: SSH-порт в API_PORTS и диапазоны в GEO_PORTS")
+
+
+# Геобаза проверялась по числу строк: подмена с тем же числом строк, но другим охватом адресов проходила.
+# Теперь сравнивается и сумма адресов IPv4 с прошлым подтверждённым применением (файл geo.addrs, как geo.count).
+upd = replace_once(upd, '''
+# 2. Сканеры: списки + ASN + extra
+''', '''
+# То же по числу адресов: список с прежним числом строк, но другим охватом (весь IPv4 или одиночные адреса) проходил по счётчику строк.
+if ! addrs=$(python3 -I - "$TMP/ru4" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
+import ipaddress
+from pathlib import Path
+import sys
+print(sum(ipaddress.ip_network(line, strict=False).num_addresses
+          for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()))
+PY
+); then
+  fail_keep "не удалось посчитать адреса геобазы"
+fi
+if [ -s "$DIR/geo.addrs" ]; then
+  previous_addrs=$(cat "$DIR/geo.addrs")
+  if [[ "$previous_addrs" =~ ^[0-9]{1,12}$ ]] && [ "$previous_addrs" -gt 0 ]; then
+    python3 -I - "$addrs" "$previous_addrs" "$MAX_GROWTH" "$MIN_KEEP" <<'PY' || fail_keep "аномальное изменение числа адресов RU IPv4 в геобазе ($previous_addrs → $addrs)"
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
+import sys
+current, previous, growth, keep = map(float, sys.argv[1:])
+sys.exit(0 if keep * previous <= current <= growth * previous else 1)
+PY
+  else
+    note "WARN: geo.addrs повреждён, сравнение по адресам пропущено до следующего применения"
+  fi
+fi
+
+# 2. Сканеры: списки + ASN + extra
+''', "1.11.1 д5: геобаза по числу адресов")
+upd = replace_once(upd, '''printf '%s\\n' "$n" > "$count_target" || fail_save "не сохранилось число RU IPv4"
+''', '''printf '%s\\n' "$n" > "$count_target" || fail_save "не сохранилось число RU IPv4"
+addrs_target=$DIR/geo.addrs
+if [ "$PENDING" = 1 ]; then addrs_target=$DIR/geo.addrs.pending; fi
+printf '%s\\n' "$addrs" > "$addrs_target" || fail_save "не сохранилось число адресов RU IPv4"
+''', "1.11.1 д5: запись geo.addrs")
+# geo.addrs подтверждается, откатывается и чистится вместе с geo.count.
+menu = replace_once(menu, '''        for name in ("fw.nft", "geo.count"):''', '''        for name in ("fw.nft", "geo.count", "geo.addrs"):''', "1.11.1 д5: откат geo.addrs")
+menu = replace_once(menu, '''        (DIRECTORY / "geo.count.pending").unlink(missing_ok=True)
+        drop_state(state)''', '''        (DIRECTORY / "geo.count.pending").unlink(missing_ok=True)
+        (DIRECTORY / "geo.addrs.pending").unlink(missing_ok=True)
+        drop_state(state)''', "1.11.1 д5: откат убирает geo.addrs.pending")
+menu = replace_once(menu, '''            shutil.copy2(count_snapshot, state / "geo.count")
+''', '''            shutil.copy2(count_snapshot, state / "geo.count")
+        addrs_snapshot = DIRECTORY / "geo.addrs"
+        if addrs_snapshot.exists():
+            shutil.copy2(addrs_snapshot, state / "geo.addrs")
+''', "1.11.1 д5: снимок geo.addrs")
+menu = replace_once(menu, '''            os.replace(DIRECTORY / "geo.count.pending", DIRECTORY / "geo.count")
+''', '''            os.replace(DIRECTORY / "geo.count.pending", DIRECTORY / "geo.count")
+            if (DIRECTORY / "geo.addrs.pending").exists():
+                os.replace(DIRECTORY / "geo.addrs.pending", DIRECTORY / "geo.addrs")
+''', "1.11.1 д5: подтверждение geo.addrs")
+menu = replace_once(menu, '''    (DIRECTORY / "fw.nft.pending").unlink(missing_ok=True)
+    (DIRECTORY / "geo.count.pending").unlink(missing_ok=True)
+    NFT_DROPIN.unlink(missing_ok=True)''', '''    (DIRECTORY / "fw.nft.pending").unlink(missing_ok=True)
+    (DIRECTORY / "geo.count.pending").unlink(missing_ok=True)
+    (DIRECTORY / "geo.addrs.pending").unlink(missing_ok=True)
+    NFT_DROPIN.unlink(missing_ok=True)''', "1.11.1 д5: удаление правил убирает geo.addrs.pending")
+
+
+# Анонсы ASN не проходили проверку роста (она была только у списков): один подменённый ответ закрывал бы 39 % IPv4.
+# Теперь свежий ответ сравнивается с кэшем этого ASN; при аномалии берётся кэш, а причину пишет growth_ok.
+upd = replace_once(upd, '''  fetch_asn "$asn" "$fresh" && answered=1
+  if [ -s "$fresh" ]; then
+    asn_source="$fresh"
+  elif cache_fresh "$asn_cache"; then
+    asn_source="$asn_cache"
+    asn_cached=$((asn_cached+1))
+    if [ "$answered" = 1 ]; then
+      note "WARN: у $asn сейчас нет анонсов, использую кэш"
+''', '''  fetch_asn "$asn" "$fresh" && answered=1
+  asn_anomaly=0
+  if [ -s "$fresh" ] && ! growth_ok "$fresh" "$asn_cache" "$asn"; then asn_anomaly=1; fi
+  if [ -s "$fresh" ]; then
+    asn_source="$fresh"
+  elif cache_fresh "$asn_cache"; then
+    asn_source="$asn_cache"
+    asn_cached=$((asn_cached+1))
+    if [ "$asn_anomaly" = 1 ]; then
+      :  # причину («аномальный размер списка») уже записал growth_ok
+    elif [ "$answered" = 1 ]; then
+      note "WARN: у $asn сейчас нет анонсов, использую кэш"
+''', "1.11.1 д5: рост ASN проверяется как у списков")
+
+
+# Откат с GitHub: в списке три самые новые версии (кроме установленной), а не все.
+menu = replace_once(menu, '''    choices = [release for release in releases if release["version"] != FW_VERSION]
+    if not choices:
+        print("Других версий на GitHub нет.")''', '''    choices = [release for release in releases if release["version"] != FW_VERSION][:3]  # три самые новые
+    if not choices:
+        print("Других версий на GitHub нет.")''', "1.11.1 д5: в списке отката три версии")
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):
@@ -7211,6 +7405,28 @@ new_text = replace_once(new_text, '''[ -s /opt/fw/fw.nft ] || exit 0; for s in /
                         '''[ -s /opt/fw/fw.nft ] || exit 0; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; for s in /opt/fw/.rollback-*;''', "1.11.1 р4д3: fw-early, проверка загруженной таблицы раньше сообщения")
 new_text = replace_once(new_text, '''; esac; done; /usr/sbin/nft list chain inet fw input >/dev/null 2>&1 && exit 0; /usr/sbin/nft -c -f''',
                         '''; esac; done; /usr/sbin/nft -c -f''', "1.11.1 р4д3: fw-early, убран повторный вызов проверки")
+
+# ---- 1.11.1: по отчёту агента, день 5, установщик (python3 -I везде; копий отката не больше 10)
+
+# python3 - и python3 -c кладут текущий каталог в sys.path, а python3 ФАЙЛ запускается без -I: root, запустивший установщик
+# из чужого каталога, выполнил бы оттуда ipaddress.py.
+for _old, _new, _expected in (("python3 - ", "python3 -I - ", 3),
+                              ("python3 -c ", "python3 -I -c ", 2),
+                              ('python3 "$stage/fw-menu"', 'python3 -I "$stage/fw-menu"', 2)):
+    assert new_text.count(_old) == _expected, (_old, new_text.count(_old))
+    new_text = new_text.replace(_old, _new)
+
+new_text = replace_once(new_text, '''  for path in "$MENU" "$SERVICE" "$TIMER" "$NFT_DROPIN"; do
+    if [ -f "$path" ]; then cp -p "$path" "$backup/${path##*/}"; fi
+  done
+''', '''  for path in "$MENU" "$SERVICE" "$TIMER" "$NFT_DROPIN"; do
+    if [ -f "$path" ]; then cp -p "$path" "$backup/${path##*/}"; fi
+  done
+  # Копий отката хранится не больше 10: самые старые удаляются, только что созданная остаётся.
+  ls -1dt /root/fw-rollbacks/upgrade.* 2>/dev/null | tail -n +11 | while IFS= read -r old_backup; do
+    case "${old_backup##*/}" in upgrade.????????) rm -rf -- "$old_backup" ;; esac
+  done || true
+''', "1.11.1 д5: не больше 10 копий отката")
 
 new_hashes = {}
 for key, marker in (("update", "FW_UPDATER_FILE"), ("menu", "FW_MENU_FILE"), ("seed", "FW_SEED_FILE")):

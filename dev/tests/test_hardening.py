@@ -246,7 +246,7 @@ class PackageStep(unittest.TestCase):
     def run_block(self, installed, update_ok=True):
         import subprocess
         start = TEXT.index("# Пакеты:")
-        end = TEXT.index("python3 -c 'import sys; sys.exit(sys.version_info", start)
+        end = TEXT.index("python3 -I -c 'import sys; sys.exit(sys.version_info", start)
         block = TEXT[start:end]
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

@@ -74,7 +74,7 @@ else
     || echo 'WARN: apt-get update не удался, ставлю из того, что есть в кэше' >&2
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $missing </dev/null
 fi
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || {
+python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' || {
   echo 'Нужен Python 3.9 или новее.' >&2
   exit 1
 }
@@ -173,8 +173,11 @@ note() {
 }
 # paint КОД ТЕКСТ [ПОТОК]: цвет только в терминале (не в журнале systemd) и без NO_COLOR.
 paint() {
-  if [ -t "${3:-1}" ] && [ -z "${NO_COLOR:-}" ]; then printf '\033[%sm%s\033[0m\n' "$1" "$2"
-  else printf '%s\n' "$2"; fi
+  # В тексте бывает чужая строка (причина из списка или файла): управляющие символы убираем, как в note.
+  local text
+  text=$(printf '%s' "$2" | tr -d '\000-\010\013-\037\177')
+  if [ -t "${3:-1}" ] && [ -z "${NO_COLOR:-}" ]; then printf '\033[%sm%s\033[0m\n' "$1" "$text"
+  else printf '%s\n' "$text"; fi
 }
 record_result() { RESULT_SET=1; [ "$DRY" = 1 ] || printf '%s\n' "$1" > "$DIR/last-result" 2>/dev/null || true; }
 fail_keep() {
@@ -547,7 +550,7 @@ try:
         with open(report_path, "a", encoding="utf-8") as report_file:
             for item in skipped:
                 report_file.write(f"{label}\t{item}\n")
-except (OSError, AttributeError, KeyError, TypeError, ValueError) as error:
+except (OSError, AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
     sys.exit(str(error) or "некорректный ответ RIPEstat")
 PY
 }
@@ -865,6 +868,32 @@ sys.exit(0 if keep * previous <= current <= growth * previous else 1)
 PY
 fi
 
+# То же по числу адресов: список с прежним числом строк, но другим охватом (весь IPv4 или одиночные адреса) проходил по счётчику строк.
+if ! addrs=$(python3 -I - "$TMP/ru4" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
+import ipaddress
+from pathlib import Path
+import sys
+print(sum(ipaddress.ip_network(line, strict=False).num_addresses
+          for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()))
+PY
+); then
+  fail_keep "не удалось посчитать адреса геобазы"
+fi
+if [ -s "$DIR/geo.addrs" ]; then
+  previous_addrs=$(cat "$DIR/geo.addrs")
+  if [[ "$previous_addrs" =~ ^[0-9]{1,12}$ ]] && [ "$previous_addrs" -gt 0 ]; then
+    python3 -I - "$addrs" "$previous_addrs" "$MAX_GROWTH" "$MIN_KEEP" <<'PY' || fail_keep "аномальное изменение числа адресов RU IPv4 в геобазе ($previous_addrs → $addrs)"
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
+import sys
+current, previous, growth, keep = map(float, sys.argv[1:])
+sys.exit(0 if keep * previous <= current <= growth * previous else 1)
+PY
+  else
+    note "WARN: geo.addrs повреждён, сравнение по адресам пропущено до следующего применения"
+  fi
+fi
+
 # 2. Сканеры: списки + ASN + extra
 : > "$TMP/scan_raw"; ok=0; cached=0; missing=0
 # Источник без свежих данных и без кэша пропускается с предупреждением:
@@ -901,12 +930,16 @@ for asn in $(clean "$DIR/asn.txt"); do
   fresh="$TMP/asn/$asn"
   answered=0
   fetch_asn "$asn" "$fresh" && answered=1
+  asn_anomaly=0
+  if [ -s "$fresh" ] && ! growth_ok "$fresh" "$asn_cache" "$asn"; then asn_anomaly=1; fi
   if [ -s "$fresh" ]; then
     asn_source="$fresh"
   elif cache_fresh "$asn_cache"; then
     asn_source="$asn_cache"
     asn_cached=$((asn_cached+1))
-    if [ "$answered" = 1 ]; then
+    if [ "$asn_anomaly" = 1 ]; then
+      :  # причину («аномальный размер списка») уже записал growth_ok
+    elif [ "$answered" = 1 ]; then
       note "WARN: у $asn сейчас нет анонсов, использую кэш"
     else
       note "WARN: для $asn использую кэш"
@@ -1104,11 +1137,29 @@ fi
 ssh_ports_now=$(timeout 5 sshd -T 2>/dev/null | awk 'tolower($1)=="port" {print $2}')
 [ -n "$ssh_ports_now" ] || ssh_ports_now=$(awk 'tolower($1)=="port" && $2 ~ /^[0-9]+$/ {print $2}' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null)
 [ -n "$ssh_ports_now" ] || ssh_ports_now=22
-geo_ports_now=$(printf '%s ' $GEO_PORTS)
+# port_listed ПОРТ СПИСОК: порт входит в список (через пробел или запятую, допускаются диапазоны 20-30).
+port_listed() {
+  local port=$1 token low high
+  local -a tokens
+  [[ "$port" =~ ^[0-9]{1,5}$ ]] || return 1
+  IFS=' ,' read -r -a tokens <<< "$2"
+  for token in ${tokens[@]+"${tokens[@]}"}; do
+    if [[ "$token" =~ ^[0-9]{1,5}$ ]]; then
+      [ "$token" -eq "$port" ] && return 0
+    elif [[ "$token" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
+      low=${BASH_REMATCH[1]}; high=${BASH_REMATCH[2]}
+      if [ "$port" -ge "$low" ] && [ "$port" -le "$high" ]; then return 0; fi
+    fi
+  done
+  return 1
+}
 for ssh_port in $ssh_ports_now; do
-  case " $geo_ports_now" in
-    *" $ssh_port "*) note "WARN: порт SSH $ssh_port входит в GEO_PORTS — вход по SSH будет только из России и с доверенных адресов; если так не задумано, уберите порт из GEO_PORTS" ;;
-  esac
+  if port_listed "$ssh_port" "$GEO_PORTS"; then
+    note "WARN: порт SSH $ssh_port входит в GEO_PORTS — вход по SSH будет только из России и с доверенных адресов; если так не задумано, уберите порт из GEO_PORTS"
+  fi
+  if port_listed "$ssh_port" "$API_PORTS"; then
+    fail_keep "порт SSH $ssh_port входит в API_PORTS: вход по SSH останется только адресам из API_ALLOW, а доверенные адреса вне него потеряют доступ. Уберите порт SSH из API_PORTS"
+  fi
 done
 
 # 5. Сборка nft
@@ -1277,6 +1328,9 @@ if ! cat "$TMP/new.nft" > "$staged_rules" || ! sync "$staged_rules" || ! mv -f "
   fail_save "не сохранилась копия правил"
 fi
 printf '%s\n' "$n" > "$count_target" || fail_save "не сохранилось число RU IPv4"
+addrs_target=$DIR/geo.addrs
+if [ "$PENDING" = 1 ]; then addrs_target=$DIR/geo.addrs.pending; fi
+printf '%s\n' "$addrs" > "$addrs_target" || fail_save "не сохранилось число адресов RU IPv4"
 if [ "$ok" -gt 0 ]; then
   mkdir -p "$SCAN_CACHE" || fail_save "не создался каталог кэша списков"
   for fresh in "$TMP/scanner/"*; do
@@ -1959,7 +2013,7 @@ def docker_network_inventory(command):
             container = json.loads(line)
             if isinstance(container, dict) and isinstance(container.get("pid"), int) and container["pid"] > 0:
                 containers.append(container)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
     return containers
 
@@ -2961,7 +3015,7 @@ def parse_ripe_owner(text):
         if junk_name(holder):
             holder = ""  # токен или ключ вместо названия: показываем только номер AS
         return f"{holder} AS{int(first['asn'])}" if holder else f"AS{int(first['asn'])}"
-    except (ValueError, KeyError, IndexError, TypeError):
+    except (ValueError, KeyError, IndexError, TypeError, RecursionError):
         return ""
 
 
@@ -2995,7 +3049,7 @@ def parse_whois_owner(text):
         fields = {}
         for item in json.loads(text)["data"]["records"][0]:
             fields.setdefault(clean_text(item["key"]).lower(), clean_text(item["value"]).strip())
-    except (ValueError, KeyError, IndexError, TypeError):
+    except (ValueError, KeyError, IndexError, TypeError, RecursionError):
         return "", ""
     # В descr у RIPE часто стоит адрес улицы («11 Hanbury St»): такое не берём, остаётся netname.
     if fields.get("descr", " ")[:1].isdigit():
@@ -3040,7 +3094,7 @@ def parse_rdap_owner(text):
         name = name or ("" if junk_name(fallback) else fallback)
         country = clean_text(str(data.get("country") or "")).strip()
         return name, country if re.fullmatch(r"[A-Za-z]{2}", country) else ""
-    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
         return "", ""
 
 
@@ -3058,7 +3112,7 @@ def lookup_owner(address):
         loaded = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             cache = loaded
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         pass
     now = int(datetime.datetime.now().timestamp())
     entry = cache.get(address)
@@ -3096,7 +3150,7 @@ def lookup_owner(address):
             try:  # запросы идут параллельно: перед записью перечитываем файл, чтобы не потерять чужие записи
                 loaded = json.loads(path.read_text(encoding="utf-8"))
                 cache = loaded if isinstance(loaded, dict) else cache
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 pass
             owner = tidy_owner(owner)
             cache[address] = [owner, now]
@@ -3670,7 +3724,7 @@ def rollback_rules(token, locked=False):
         elif quiet("nft", "list", "table", "inet", "fw"):
             subprocess.run(["nft", "delete", "table", "inet", "fw"], check=True)
         # Отметка ставится до переноса: если откат оборвался после него, повтор не примет возвращённый файл за отсутствующий.
-        for name in ("fw.nft", "geo.count"):
+        for name in ("fw.nft", "geo.count", "geo.addrs"):
             saved, mark = state / name, state / (".restored-" + name)
             if saved.exists():
                 mark.touch()
@@ -3680,6 +3734,7 @@ def rollback_rules(token, locked=False):
         changed = restore_settings(settings_source)
         (DIRECTORY / "fw.nft.pending").unlink(missing_ok=True)
         (DIRECTORY / "geo.count.pending").unlink(missing_ok=True)
+        (DIRECTORY / "geo.addrs.pending").unlink(missing_ok=True)
         drop_state(state)
         print("Правила и снимок восстановлены.")
         if changed:
@@ -4133,7 +4188,7 @@ def clean_ssh_item(entry):
 def load_ssh_keys():
     try:
         data = json.loads(SSH_KEYS_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return []
     return [clean_ssh_item(item) for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
@@ -5185,15 +5240,18 @@ def _apply_rules_locked(use_prerouting):
         count_snapshot = DIRECTORY / "geo.count"
         if count_snapshot.exists():
             shutil.copy2(count_snapshot, state / "geo.count")
+        addrs_snapshot = DIRECTORY / "geo.addrs"
+        if addrs_snapshot.exists():
+            shutil.copy2(addrs_snapshot, state / "geo.addrs")
         (state / ".incomplete").unlink()  # снимки сняты: дальше откат возвращает всё как раньше
         subprocess.run(["systemd-run", "--quiet", "--collect", "--unit=" + unit,
-                        "--on-active=15min", str(MENU_FILE), "--rollback", token],
+                        "--timer-property=AccuracySec=1s", "--on-active=15min", str(MENU_FILE), "--rollback", token],
                        check=True)
         env = {**os.environ, "FW_PENDING": "1"}
         if subprocess.run([str(DIRECTORY / "update-fw.sh")], env=env, check=False).returncode:
             raise RuntimeError("обновление завершилось с ошибкой")
         subprocess.run(["systemd-run", "--quiet", "--collect", "--unit=" + confirm_unit,
-                        "--on-active=" + str(timeout) + "s", str(MENU_FILE), "--rollback", token],
+                        "--timer-property=AccuracySec=1s", "--on-active=" + str(timeout) + "s", str(MENU_FILE), "--rollback", token],
                        check=True)
         run("systemctl", "stop", unit + ".timer")
         if not ask_confirmation(timeout):
@@ -5206,6 +5264,8 @@ def _apply_rules_locked(use_prerouting):
         if confirmed:
             os.replace(DIRECTORY / "fw.nft.pending", DIRECTORY / "fw.nft")
             os.replace(DIRECTORY / "geo.count.pending", DIRECTORY / "geo.count")
+            if (DIRECTORY / "geo.addrs.pending").exists():
+                os.replace(DIRECTORY / "geo.addrs.pending", DIRECTORY / "geo.addrs")
             if not NFT_DROPIN.exists():
                 NFT_DROPIN.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
                 subprocess.run(["install", "-m", "0644", str(DIRECTORY / "nftables-restore.conf"), str(NFT_DROPIN)], check=True)
@@ -5288,6 +5348,7 @@ def _remove_rules_locked():
     (DIRECTORY / "fw.nft").unlink(missing_ok=True)
     (DIRECTORY / "fw.nft.pending").unlink(missing_ok=True)
     (DIRECTORY / "geo.count.pending").unlink(missing_ok=True)
+    (DIRECTORY / "geo.addrs.pending").unlink(missing_ok=True)
     NFT_DROPIN.unlink(missing_ok=True)
     run("systemctl", "daemon-reload")
     directory_fd = os.open(DIRECTORY, os.O_RDONLY | os.O_DIRECTORY)
@@ -6158,7 +6219,7 @@ def install_version(version):
         if subprocess.run(["bash", "-n", str(path)], check=False).returncode:
             paint(31, "ОШИБКА — в скачанном установщике синтаксическая ошибка. Ничего не изменено.")
             return False
-        result = subprocess.run(["bash", str(path)], stdin=subprocess.DEVNULL, check=False)
+        result = subprocess.run(["bash", str(path)], stdin=subprocess.DEVNULL, cwd="/", check=False)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
     if result.returncode:
@@ -6201,7 +6262,7 @@ def rollback_remote():
     releases = load_releases()
     if releases is None:
         return
-    choices = [release for release in releases if release["version"] != FW_VERSION]
+    choices = [release for release in releases if release["version"] != FW_VERSION][:3]  # три самые новые
     if not choices:
         print("Других версий на GitHub нет.")
         return
@@ -8254,14 +8315,14 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    'e57111a9dd66c0803af87a76e92ce7fd6df80e517eb72390d60de638640f0f2e' "$stage/update-fw.sh" \
-    '988f32855480ea52aae00e41e188d30886099757b18c7665cea772f4d9517f99' "$stage/fw-menu" \
+    '34b1b64e591ce4634e80fba5fc63db74e96ac1a0df50aee8a99e1c83b3ce7216' "$stage/update-fw.sh" \
+    '0dc41655fe4445e4566ea924b09a4c144ced2f6239716dc87269df0781509a1f' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1
 fi
 bash -n "$stage/update-fw.sh"
-python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$stage/fw-menu"
+python3 -I -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$stage/fw-menu"
 
 # Раскладывает стартовый кэш; уже существующие файлы кэша не трогает.
 install_seed() {
@@ -8286,7 +8347,7 @@ AS51932
 AS34500'
 
 detect_admin() {
-python3 - <<'PY'
+python3 -I - <<'PY'
 import ipaddress
 import os
 import re
@@ -8351,6 +8412,10 @@ if [ "$mode" = upgrade ]; then
   for path in "$MENU" "$SERVICE" "$TIMER" "$NFT_DROPIN"; do
     if [ -f "$path" ]; then cp -p "$path" "$backup/${path##*/}"; fi
   done
+  # Копий отката хранится не больше 10: самые старые удаляются, только что созданная остаётся.
+  ls -1dt /root/fw-rollbacks/upgrade.* 2>/dev/null | tail -n +11 | while IFS= read -r old_backup; do
+    case "${old_backup##*/}" in upgrade.????????) rm -rf -- "$old_backup" ;; esac
+  done || true
 
   install -m 0755 "$stage/update-fw.sh" "$FW/.update-fw.new"
   mv -fT "$FW/.update-fw.new" "$FW/update-fw.sh"
@@ -8426,12 +8491,12 @@ while IFS='=' read -r key value; do
     NODE_PORTS) NODE_PORTS=$value ;;
     HOOK) HOOK=$value ;;
   esac
-done < <(python3 "$stage/fw-menu" --suggest 2>/dev/null </dev/null || true)
+done < <(python3 -I "$stage/fw-menu" --suggest 2>/dev/null </dev/null || true)
 [ "$HOOK" = prerouting ] || HOOK=input
 
 echo
 echo "Сервер: $PROFILE"
-python3 "$stage/fw-menu" --profile 2>/dev/null </dev/null | sed -n '/^  [A-Z]/p' || true
+python3 -I "$stage/fw-menu" --profile 2>/dev/null </dev/null | sed -n '/^  [A-Z]/p' || true
 if [ -n "$PORTS" ]; then
   echo "Клиенты подключаются на порты: $PORTS"
 else
@@ -8474,7 +8539,7 @@ if [ -n "$NODE_PORTS" ]; then
   fi
   if [ -n "$panel_ip" ]; then
     read -r -a panel_list <<< "$panel_ip"
-    panel_ip=$(python3 - "${panel_list[@]}" <<'PY'
+    panel_ip=$(python3 -I - "${panel_list[@]}" <<'PY'
 import ipaddress
 import sys
 try:
@@ -8491,7 +8556,7 @@ fi
 
 lan_default=""
 server_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}' || true)
-lan_candidate=$(python3 - "$server_ip" <<'PY'
+lan_candidate=$(python3 -I - "$server_ip" <<'PY'
 import ipaddress, sys
 try:
     address = ipaddress.ip_address(sys.argv[1])

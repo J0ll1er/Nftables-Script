@@ -677,7 +677,8 @@ class TerminalSafety(Base):
     def test_updater_note_strips_escape_sequences_and_long_lines(self):
         text = (ROOT / "build" / "update-fw.sh").read_text()
         body = re.search(r"^note\(\) \{.*?^\}\n", text, re.S | re.M).group()
-        script = body + 'logline() { :; }\nWARN_LOG=/dev/null\nnote "WARN: $(printf \'\\033]0;X\\007\\033[2Jпривет\')$(head -c 2000 /dev/zero | tr \'\\0\' Z)"\n'
+        helper = re.search(r"^strip_ctl\(\) \{.*?^\}\n", text, re.S | re.M).group()
+        script = helper + body + 'logline() { :; }\nWARN_LOG=/dev/null\nnote "WARN: $(printf \'\\033]0;X\\007\\033[2Jпривет\')$(head -c 2000 /dev/zero | tr \'\\0\' Z)"\n'
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
         self.assertNotIn("\x1b", result.stderr)
         self.assertIn("привет", result.stderr)

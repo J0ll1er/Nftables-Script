@@ -5,6 +5,7 @@ fw_install_main() {
 # Без диалога: FW_GEO_PORTS="443 8443" FW_PANEL_IP="203.0.113.10" FW_DEFAULT_ASN=да|нет FW_BLOCKLIST_SSH=да|нет
 set -euo pipefail
 umask 022
+unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT  # дочерние python3 (ufw и др.) не подхватят чужие модули
 FW_VERSION='1.11.1'
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -164,10 +165,14 @@ on_exit() {
   fi
 }
 trap on_exit EXIT
+# strip_ctl: убирает из потока управляющие символы C0, C1 и символы смены направления текста (RLO и подобные).
+strip_ctl() {
+  tr -d '\000-\010\013-\037\177' | LC_ALL=C sed -E 's/\xC2[\x80-\x9F]//g; s/\xE2\x80[\x8E\x8F\xAA-\xAE]//g; s/\xE2\x81[\xA6-\xA9]//g'
+}
 note() {
   # Строка может содержать чужой текст (список, ответ API): режем длину и убираем управляющие символы, чтобы ESC не дошёл до терминала.
   local msg=${1:0:500}
-  msg=$(printf '%s' "$msg" | tr -d '\000-\010\013-\037\177' | tr '\n' ' ')
+  msg=$(printf '%s' "$msg" | strip_ctl | tr '\n' ' ')
   echo "$msg" >&2; logline "$msg"
   case "$msg" in WARN:*) echo "${msg#WARN: }" >> "$WARN_LOG" 2>/dev/null || true ;; esac
 }
@@ -175,7 +180,7 @@ note() {
 paint() {
   # В тексте бывает чужая строка (причина из списка или файла): управляющие символы убираем, как в note.
   local text
-  text=$(printf '%s' "$2" | tr -d '\000-\010\013-\037\177')
+  text=$(printf '%s' "$2" | strip_ctl)
   if [ -t "${3:-1}" ] && [ -z "${NO_COLOR:-}" ]; then printf '\033[%sm%s\033[0m\n' "$1" "$text"
   else printf '%s\n' "$text"; fi
 }
@@ -357,7 +362,24 @@ V4='^([0-9]{1,3}\.){3}[0-9]{1,3}(/([1-9]|[12][0-9]|3[0-2]))?$'
 V6='^[0-9a-fA-F]*:[0-9a-fA-F:]*(/([1-9][0-9]?|1[01][0-9]|12[0-8]))?$'
 # ::ffff:a.b.c.d (IPv4 в записи IPv6) приводится к обычному IPv4: иначе он не попал бы ни в один набор.
 debom() { LC_ALL=C sed 's/\xEF\xBB\xBF//g' "$@"; }   # метка порядка байтов UTF-8 из Блокнота Windows
-clean() { debom "$@" 2>/dev/null | sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\.[0-9]+){3})$/\1/' | grep -v '^$'; }
+# unmap_hex: ::ffff:cb00:710a (и с префиксом от /96) превращается в 203.0.113.10; остальное проходит как есть.
+unmap_hex() {
+  awk '
+    function hx(s,  i, v) { v = 0; s = tolower(s); for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return v }
+    {
+      base = $0; pref = ""; slash = index($0, "/")
+      if (slash) { base = substr($0, 1, slash - 1); pref = substr($0, slash + 1) }
+      n = split(base, p, ":")
+      if (n == 5 && p[1] == "" && p[2] == "" && tolower(p[3]) == "ffff" && p[4] ~ /^[0-9a-fA-F]+$/ && p[5] ~ /^[0-9a-fA-F]+$/ \
+          && length(p[4]) <= 4 && length(p[5]) <= 4 && (pref == "" || (pref ~ /^[0-9]+$/ && pref + 0 >= 96 && pref + 0 <= 128))) {
+        hi = hx(p[4]); lo = hx(p[5])
+        out = sprintf("%d.%d.%d.%d", int(hi / 256), hi % 256, int(lo / 256), lo % 256)
+        if (pref != "" && pref + 0 < 128) out = out "/" (pref - 96)
+        print out
+      } else print $0
+    }'
+}
+clean() { debom "$@" 2>/dev/null | sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\.[0-9]+){3})$/\1/' | grep -v '^$' | unmap_hex; }
 split() { clean "$1" | grep -E "$V4" | sort -u > "$2"; clean "$1" | grep -E "$V6" | sort -u > "$3"; }
 
 # Свои списки с GitHub: /opt/fw/sources.txt, на строку одна запись
@@ -425,7 +447,7 @@ if okfile:
                     approved.add(ipaddress.ip_network(text_ok))
                 except ValueError:
                     pass
-    except OSError:
+    except (OSError, ValueError):
         pass
 try:
     for raw in source.read_text(encoding="utf-8-sig").splitlines():
@@ -478,7 +500,8 @@ PY
 growth_ok() {
   local fresh=$1 cache=$2 label=$3
   cache_fresh "$cache" || return 0
-  if ! python3 -I - "$fresh" "$cache" "$MAX_GROWTH" "$MIN_KEEP" <<'PY'
+  local rc=0
+  python3 -I - "$fresh" "$cache" "$MAX_GROWTH" "$MIN_KEEP" <<'PY' || rc=$?
 import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 from pathlib import Path
 import sys
@@ -489,16 +512,20 @@ def sizes(path):
     return (len(networks),
             sum(network.num_addresses for network in networks if network.version == 4),
             sum(max(1, network.num_addresses // (1 << 64)) for network in networks if network.version == 6))
-new, old = (sizes(p) for p in sys.argv[1:3])
+try:
+    old = sizes(sys.argv[2])
+except (OSError, ValueError, RecursionError):
+    sys.exit(2)  # кэш повреждён: сравнивать не с чем
+new = sizes(sys.argv[1])
 growth, keep = float(sys.argv[3]), float(sys.argv[4])
 sys.exit(0 if all(not previous or keep * previous <= current <= growth * previous
                   for current, previous in zip(new, old)) else 1)
 PY
-  then
-    rm -f -- "$fresh"
-    note "WARN: аномальный размер списка $label, использую кэш"
-    return 1
-  fi
+  case "$rc" in
+    0) return 0 ;;
+    2) rm -f -- "$cache"; note "WARN: кэш $label повреждён и удалён, сравнение размера пропущено"; return 0 ;;
+    *) rm -f -- "$fresh"; note "WARN: аномальный размер списка $label, использую кэш"; return 1 ;;
+  esac
 }
 
 # asn_prefixes ASN ОТВЕТ_RIPESTAT НАЗНАЧЕНИЕ
@@ -528,7 +555,7 @@ if okfile:
                     approved.add(ipaddress.ip_network(text_ok))
                 except ValueError:
                     pass
-    except OSError:
+    except (OSError, ValueError):
         pass
 label = asn
 try:
@@ -582,7 +609,7 @@ SKIP = [ipaddress.ip_network(net) for net in (
     "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
     "224.0.0.0/4", "240.0.0.0/4", "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8")]
 found = set()
-for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="strict").splitlines():
+for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines():
     line = line.partition("#")[0].strip()
     if not line:
         continue
@@ -929,9 +956,14 @@ for asn in $(clean "$DIR/asn.txt"); do
   asn_cache="$DIR/asn_$asn.cache"
   fresh="$TMP/asn/$asn"
   answered=0
+  ripe_before=$SRC_RIPE; ipverse_before=$SRC_IPVERSE
   fetch_asn "$asn" "$fresh" && answered=1
   asn_anomaly=0
-  if [ -s "$fresh" ] && ! growth_ok "$fresh" "$asn_cache" "$asn"; then asn_anomaly=1; fi
+  if [ -s "$fresh" ] && ! growth_ok "$fresh" "$asn_cache" "$asn"; then
+    asn_anomaly=1
+    if [ "$SRC_RIPE" -gt "$ripe_before" ]; then SRC_RIPE=$((SRC_RIPE-1))
+    elif [ "$SRC_IPVERSE" -gt "$ipverse_before" ]; then SRC_IPVERSE=$((SRC_IPVERSE-1)); fi
+  fi
   if [ -s "$fresh" ]; then
     asn_source="$fresh"
   elif cache_fresh "$asn_cache"; then
@@ -974,7 +1006,7 @@ if [ "$asn_total" -gt 0 ]; then
   echo "$asn_line"
   if [ "$asn_warn" = 1 ]; then logline "WARN: $asn_line"; fi
 fi
-debom "$DIR/extra.txt" >> "$TMP/scan_raw" 2>/dev/null
+clean "$DIR/extra.txt" >> "$TMP/scan_raw" 2>/dev/null
 normalize_scanners "$TMP/scan_raw" "$TMP/scan_normalized" || fail_keep "список сканеров некорректен"
 # DDNS: DDNS-адреса из trusted*.txt превращаются в IP. Ответ принимается только из глобальных адресов,
 # не больше 8 на DDNS-адрес; при сбое DNS берётся кэш не старше DDNS_CACHE_HOURS часов.
@@ -1138,17 +1170,30 @@ ssh_ports_now=$(timeout 5 sshd -T 2>/dev/null | awk 'tolower($1)=="port" {print 
 [ -n "$ssh_ports_now" ] || ssh_ports_now=$(awk 'tolower($1)=="port" && $2 ~ /^[0-9]+$/ {print $2}' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null)
 [ -n "$ssh_ports_now" ] || ssh_ports_now=22
 # port_listed ПОРТ СПИСОК: порт входит в список (через пробел или запятую, допускаются диапазоны 20-30).
+# port_num ПОРТ: номер порта по записи «22», «0022», «0x16» или имени из /etc/services («ssh»); для непонятной записи ничего не печатает.
+port_num() {
+  local token=$1 value
+  if [[ "$token" =~ ^[0-9]{1,5}$ ]]; then echo $((10#$token))
+  elif [[ "$token" =~ ^0[xX][0-9a-fA-F]{1,4}$ ]]; then echo $((token))
+  elif [[ "$token" =~ ^[A-Za-z][A-Za-z0-9_.+-]*$ ]]; then
+    value=$(getent services "$token/tcp" 2>/dev/null | awk '{ split($2, a, "/"); print a[1]; exit }')
+    if [[ "$value" =~ ^[0-9]+$ ]]; then echo "$value"; fi
+  fi
+  return 0
+}
 port_listed() {
-  local port=$1 token low high
+  local port token low high
   local -a tokens
-  [[ "$port" =~ ^[0-9]{1,5}$ ]] || return 1
+  port=$(port_num "$1")
+  [[ "$port" =~ ^[0-9]+$ ]] || return 1
   IFS=' ,' read -r -a tokens <<< "$2"
   for token in ${tokens[@]+"${tokens[@]}"}; do
-    if [[ "$token" =~ ^[0-9]{1,5}$ ]]; then
-      [ "$token" -eq "$port" ] && return 0
-    elif [[ "$token" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
-      low=${BASH_REMATCH[1]}; high=${BASH_REMATCH[2]}
-      if [ "$port" -ge "$low" ] && [ "$port" -le "$high" ]; then return 0; fi
+    if [[ "$token" =~ ^([^-]+)-([^-]+)$ ]]; then
+      low=$(port_num "${BASH_REMATCH[1]}"); high=$(port_num "${BASH_REMATCH[2]}")
+      if [[ "$low" =~ ^[0-9]+$ && "$high" =~ ^[0-9]+$ ]] && [ "$port" -ge "$low" ] && [ "$port" -le "$high" ]; then return 0; fi
+    else
+      low=$(port_num "$token")
+      if [[ "$low" =~ ^[0-9]+$ ]] && [ "$low" -eq "$port" ]; then return 0; fi
     fi
   done
   return 1
@@ -1397,6 +1442,9 @@ import textwrap
 import threading
 
 
+for _python_variable in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "PYTHONINSPECT"):
+    os.environ.pop(_python_variable, None)  # дочерние python3 (ufw и др.) не должны подхватить чужие модули
+
 DIRECTORY = Path("/opt/fw")
 TRUSTED = DIRECTORY / "trusted.txt"
 UPDATER = DIRECTORY / "update-fw.sh"
@@ -1490,7 +1538,8 @@ def trusted_networks():
 
 def network_text(network):
     if network.prefixlen == network.max_prefixlen:
-        return str(network.network_address)
+        address = network.network_address
+        return str(getattr(address, "ipv4_mapped", None) or address)  # ::ffff:a.b.c.d — это обычный IPv4
     return str(network)
 
 
@@ -5123,8 +5172,11 @@ def remove_motd_notice():
 def load_latest_cache():
     try:
         data = json.loads(MOTD_CACHE.read_text(encoding="utf-8"))
-        return str(data.get("version", "")), float(data.get("checked", 0))
-    except (OSError, ValueError, AttributeError, TypeError):
+        version = str(data.get("version", ""))
+        if not VERSION_RE.fullmatch(version):
+            version = ""  # не версия (в том числе число в тысячи цифр): как будто кэша нет
+        return version, float(data.get("checked", 0))
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
         return "", 0.0
 
 
@@ -6080,7 +6132,7 @@ FW_VERSION = "1.11.1"
 FW_REPO = "J0ll1er/Nftables-Script"
 HASH_LINE = re.compile(r"^\s*sha256 fw-install\.sh:\s*([0-9a-fA-F]{64})\s*$", re.MULTILINE)
 BACKUP_ROOT = Path("/root/fw-rollbacks")
-VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+VERSION_RE = re.compile(r"\d{1,6}\.\d{1,6}\.\d{1,6}")
 MAX_REPLY_BYTES = 20_000_000  # ответ RIPEstat про ASN
 MAX_OWNER_BYTES = 1_000_000  # ответ RIPEstat про один адрес
 
@@ -8315,8 +8367,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '34b1b64e591ce4634e80fba5fc63db74e96ac1a0df50aee8a99e1c83b3ce7216' "$stage/update-fw.sh" \
-    '0dc41655fe4445e4566ea924b09a4c144ced2f6239716dc87269df0781509a1f' "$stage/fw-menu" \
+    '44c4c3c9aa262e80fc5b6ad7121377c23a0d1b178e831fffcc0efc0df1c6c1a8' "$stage/update-fw.sh" \
+    'b4085b776fa63a3ec709a1f6fca252d92ea7ae1390e23ebbffecbc88ddedd974' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1
@@ -8413,8 +8465,10 @@ if [ "$mode" = upgrade ]; then
     if [ -f "$path" ]; then cp -p "$path" "$backup/${path##*/}"; fi
   done
   # Копий отката хранится не больше 10: самые старые удаляются, только что созданная остаётся.
-  ls -1dt /root/fw-rollbacks/upgrade.* 2>/dev/null | tail -n +11 | while IFS= read -r old_backup; do
-    case "${old_backup##*/}" in upgrade.????????) rm -rf -- "$old_backup" ;; esac
+  # Считаются только каталоги upgrade.XXXXXXXX (так их называет mktemp); только что созданная не удаляется, даже если у старых «будущее» время.
+  find /root/fw-rollbacks -maxdepth 1 -type d -regextype posix-extended -regex '.*/upgrade\.[A-Za-z0-9]{8}' -printf '%T@ %p\n' 2>/dev/null \
+    | sort -rn | cut -d' ' -f2- | grep -vxF -- "$backup" | tail -n +10 | while IFS= read -r old_backup; do
+    rm -rf -- "$old_backup"
   done || true
 
   install -m 0755 "$stage/update-fw.sh" "$FW/.update-fw.new"
@@ -8548,7 +8602,7 @@ try:
         raise ValueError("сеть /0")
 except ValueError as error:
     sys.exit(f"Адрес панели не распознан: {error}")
-print(" ".join(str(n.network_address) if n.prefixlen == n.max_prefixlen else str(n) for n in networks))
+print(" ".join(str(getattr(n.network_address, "ipv4_mapped", None) or n.network_address) if n.prefixlen == n.max_prefixlen else str(n) for n in networks))
 PY
     ) || { echo 'Ничего не установлено.' >&2; exit 1; }
   fi

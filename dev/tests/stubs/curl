@@ -38,6 +38,7 @@ case "$url" in
   https://lists.blocklist.de/*)
     echo x >> "$STUB_DIR/blocklist_calls"
     if [ "${SCEN_BL:-ok}" = down ]; then echo "curl: blocklist down" >&2; exit 22; fi
+    if [ -n "${SCEN_BL_RAW:-}" ]; then printf '%b' "$SCEN_BL_RAW" | emit; exit 0; fi
     printf '%s\n' "${SCEN_BL_CONTENT:-198.51.100.7
 203.0.113.9
 2001:db8:5::1}" | emit ;;

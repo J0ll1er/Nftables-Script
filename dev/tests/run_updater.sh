@@ -24,6 +24,7 @@ printf 'AS61280\nAS34500\n' > "$T/fw/asn.txt"
 [ -z "${TEST_CONF_APPEND:-}" ] || printf '%s\n' "$TEST_CONF_APPEND" >> "$T/fw/fw.conf"
 [ -z "${TEST_LOCAL:-}" ] || printf '%s\n' "$TEST_LOCAL" > "$T/fw/local.conf"
 [ -z "${TEST_WIDE_OK:-}" ] || printf '%s\n' "$TEST_WIDE_OK" > "$T/fw/wide-ok.txt"
+[ -z "${TEST_WIDE_OK_RAW:-}" ] || printf '%b' "$TEST_WIDE_OK_RAW" > "$T/fw/wide-ok.txt"
 [ -z "${TEST_TRUSTED:-}" ] || printf '%s\n' "$TEST_TRUSTED" >> "$T/fw/trusted.txt"
 [ -z "${TEST_EXTRA:-}" ] || printf '%s\n' "$TEST_EXTRA" > "$T/fw/extra.txt"
 # TEST_GEO_ADDRS="число": прошлое подтверждённое число адресов геобазы (файл geo.addrs).
@@ -53,6 +54,8 @@ case "${CACHE_ASN:-0}" in
   *) CACHE_LIST="$CACHE_ASN" ;;
 esac
 for n in $CACHE_LIST; do echo 185.224.228.0/24 > "$T/fw/asn_AS$n.cache"; done
+# TEST_ASN_CACHE_TEXT: перезаписывает кэш AS61280 этим текстом (\n как перевод строки), в том числе мусором.
+[ -z "${TEST_ASN_CACHE_TEXT:-}" ] || printf '%b\n' "$TEST_ASN_CACHE_TEXT" > "$T/fw/asn_AS61280.cache"
 [ -z "${TEST_ASN_CACHE_AGE_DAYS:-}" ] || python3 - "$T/fw" "$TEST_ASN_CACHE_AGE_DAYS" <<'PY'
 from pathlib import Path
 import os, sys, time

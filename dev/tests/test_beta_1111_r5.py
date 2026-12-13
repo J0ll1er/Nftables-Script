@@ -334,7 +334,7 @@ class RollbackCopies(unittest.TestCase):
             (root / "upgrade.keep").mkdir()  # чужое имя не трогаем, даже самое старое
             os.utime(root / "upgrade.keep", (1, 1))
             (root / "notes.txt").write_text("x")
-            subprocess.run(["bash", "-c", snippet.replace("/root/fw-rollbacks", str(root))], check=True)
+            subprocess.run(["bash", "-c", f'backup="{root / names[-1]}"\n' + snippet.replace("/root/fw-rollbacks", str(root))], check=True)
             left = sorted(path.name for path in root.iterdir())
         self.assertEqual(left, sorted(names[3:] + ["upgrade.keep", "notes.txt"]))
 
@@ -347,7 +347,7 @@ class RollbackCopies(unittest.TestCase):
             root.mkdir()
             for index in range(10):
                 (root / f"upgrade.{chr(65 + index) * 8}").mkdir()
-            subprocess.run(["bash", "-c", text[start:end].replace("/root/fw-rollbacks", str(root))], check=True)
+            subprocess.run(["bash", "-c", f'backup="{root / ("upgrade." + "J" * 8)}"\n' + text[start:end].replace("/root/fw-rollbacks", str(root))], check=True)
             self.assertEqual(len(list(root.iterdir())), 10)
 
 

@@ -7049,6 +7049,172 @@ menu = replace_once(menu, '''    choices = [release for release in releases if r
     if not choices:
         print("Других версий на GitHub нет.")''', "1.11.1 д5: в списке отката три версии")
 
+# ---- 1.11.1: по отчёту агента, день 6 (::ffff: в hex-виде, имена портов, битый кэш списка, чужие копии отката, C1 и bidi,
+#      кэш версии, UTF-8, сводка ASN, окружение python у дочерних процессов)
+
+# Python 3.12 печатает ::ffff:203.0.113.10 как ::ffff:cb00:710a; такая запись не приводилась к IPv4 и попадала в набор IPv6.
+# Теперь clean() переводит в IPv4 и hex-вид (с префиксом от /96), а extra.txt проходит через clean() как остальные списки.
+upd = replace_once(upd, r'''clean() { debom "$@" 2>/dev/null | sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\.[0-9]+){3})$/\1/' | grep -v '^$'; }''',
+                   r'''# unmap_hex: ::ffff:cb00:710a (и с префиксом от /96) превращается в 203.0.113.10; остальное проходит как есть.
+unmap_hex() {
+  awk '
+    function hx(s,  i, v) { v = 0; s = tolower(s); for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return v }
+    {
+      base = $0; pref = ""; slash = index($0, "/")
+      if (slash) { base = substr($0, 1, slash - 1); pref = substr($0, slash + 1) }
+      n = split(base, p, ":")
+      if (n == 5 && p[1] == "" && p[2] == "" && tolower(p[3]) == "ffff" && p[4] ~ /^[0-9a-fA-F]+$/ && p[5] ~ /^[0-9a-fA-F]+$/ \
+          && length(p[4]) <= 4 && length(p[5]) <= 4 && (pref == "" || (pref ~ /^[0-9]+$/ && pref + 0 >= 96 && pref + 0 <= 128))) {
+        hi = hx(p[4]); lo = hx(p[5])
+        out = sprintf("%d.%d.%d.%d", int(hi / 256), hi % 256, int(lo / 256), lo % 256)
+        if (pref != "" && pref + 0 < 128) out = out "/" (pref - 96)
+        print out
+      } else print $0
+    }'
+}
+clean() { debom "$@" 2>/dev/null | sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\.[0-9]+){3})$/\1/' | grep -v '^$' | unmap_hex; }''',
+                   "1.11.1 д6: ::ffff: в hex-виде")
+upd = replace_once(upd, '''debom "$DIR/extra.txt" >> "$TMP/scan_raw" 2>/dev/null''',
+                   '''clean "$DIR/extra.txt" >> "$TMP/scan_raw" 2>/dev/null''', "1.11.1 д6: extra.txt через clean")
+
+# Чужой текст в итоговой строке и журнале: кроме C0 убираем C1 (U+0080–U+009F) и символы смены направления текста, как в меню.
+upd = replace_once(upd, '''note() {
+  # Строка может содержать чужой текст''', r'''# strip_ctl: убирает из потока управляющие символы C0, C1 и символы смены направления текста (RLO и подобные).
+strip_ctl() {
+  tr -d '\000-\010\013-\037\177' | LC_ALL=C sed -E 's/\xC2[\x80-\x9F]//g; s/\xE2\x80[\x8E\x8F\xAA-\xAE]//g; s/\xE2\x81[\xA6-\xA9]//g'
+}
+note() {
+  # Строка может содержать чужой текст''', "1.11.1 д6: strip_ctl")
+upd = replace_once(upd, '''  msg=$(printf '%s' "$msg" | tr -d '\\000-\\010\\013-\\037\\177' | tr '\\n' ' ')''',
+                   '''  msg=$(printf '%s' "$msg" | strip_ctl | tr '\\n' ' ')''', "1.11.1 д6: note чистит C1 и bidi")
+upd = replace_once(upd, '''  text=$(printf '%s' "$2" | tr -d '\\000-\\010\\013-\\037\\177')''',
+                   '''  text=$(printf '%s' "$2" | strip_ctl)''', "1.11.1 д6: paint чистит C1 и bidi")
+
+# Порт можно записать именем (ssh) или в hex (0x16): nft понимает оба вида, а проверка SSH-порта понимала только десятичные числа.
+upd = replace_once(upd, '''port_listed() {
+  local port=$1 token low high
+  local -a tokens
+  [[ "$port" =~ ^[0-9]{1,5}$ ]] || return 1
+  IFS=' ,' read -r -a tokens <<< "$2"
+  for token in ${tokens[@]+"${tokens[@]}"}; do
+    if [[ "$token" =~ ^[0-9]{1,5}$ ]]; then
+      [ "$token" -eq "$port" ] && return 0
+    elif [[ "$token" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
+      low=${BASH_REMATCH[1]}; high=${BASH_REMATCH[2]}
+      if [ "$port" -ge "$low" ] && [ "$port" -le "$high" ]; then return 0; fi
+    fi
+  done
+  return 1
+}''', r'''# port_num ПОРТ: номер порта по записи «22», «0022», «0x16» или имени из /etc/services («ssh»); для непонятной записи ничего не печатает.
+port_num() {
+  local token=$1 value
+  if [[ "$token" =~ ^[0-9]{1,5}$ ]]; then echo $((10#$token))
+  elif [[ "$token" =~ ^0[xX][0-9a-fA-F]{1,4}$ ]]; then echo $((token))
+  elif [[ "$token" =~ ^[A-Za-z][A-Za-z0-9_.+-]*$ ]]; then
+    value=$(getent services "$token/tcp" 2>/dev/null | awk '{ split($2, a, "/"); print a[1]; exit }')
+    if [[ "$value" =~ ^[0-9]+$ ]]; then echo "$value"; fi
+  fi
+  return 0
+}
+port_listed() {
+  local port token low high
+  local -a tokens
+  port=$(port_num "$1")
+  [[ "$port" =~ ^[0-9]+$ ]] || return 1
+  IFS=' ,' read -r -a tokens <<< "$2"
+  for token in ${tokens[@]+"${tokens[@]}"}; do
+    if [[ "$token" =~ ^([^-]+)-([^-]+)$ ]]; then
+      low=$(port_num "${BASH_REMATCH[1]}"); high=$(port_num "${BASH_REMATCH[2]}")
+      if [[ "$low" =~ ^[0-9]+$ && "$high" =~ ^[0-9]+$ ]] && [ "$port" -ge "$low" ] && [ "$port" -le "$high" ]; then return 0; fi
+    else
+      low=$(port_num "$token")
+      if [[ "$low" =~ ^[0-9]+$ ]] && [ "$low" -eq "$port" ]; then return 0; fi
+    fi
+  done
+  return 1
+}''', "1.11.1 д6: port_listed понимает имена и hex")
+
+# Повреждённый кэш списка ронял сравнение трейсбеком, а свежий верный ответ выбрасывался как «аномальный»: теперь кэш удаляется.
+upd = replace_once(upd, '''  if ! python3 -I - "$fresh" "$cache" "$MAX_GROWTH" "$MIN_KEEP" <<'PY'
+''', '''  local rc=0
+  python3 -I - "$fresh" "$cache" "$MAX_GROWTH" "$MIN_KEEP" <<'PY' || rc=$?
+''', "1.11.1 д6: growth_ok, код возврата")
+upd = replace_once(upd, '''new, old = (sizes(p) for p in sys.argv[1:3])
+growth, keep''', '''try:
+    old = sizes(sys.argv[2])
+except (OSError, ValueError, RecursionError):
+    sys.exit(2)  # кэш повреждён: сравнивать не с чем
+new = sizes(sys.argv[1])
+growth, keep''', "1.11.1 д6: growth_ok, битый кэш")
+upd = replace_once(upd, '''PY
+  then
+    rm -f -- "$fresh"
+    note "WARN: аномальный размер списка $label, использую кэш"
+    return 1
+  fi
+}''', '''PY
+  case "$rc" in
+    0) return 0 ;;
+    2) rm -f -- "$cache"; note "WARN: кэш $label повреждён и удалён, сравнение размера пропущено"; return 0 ;;
+    *) rm -f -- "$fresh"; note "WARN: аномальный размер списка $label, использую кэш"; return 1 ;;
+  esac
+}''', "1.11.1 д6: growth_ok, итог по коду")
+
+# Не UTF-8 в wide-ok.txt и в ответе blocklist.de: трейсбек вместо сообщения.
+_old = '''                except ValueError:
+                    pass
+    except OSError:
+        pass
+'''
+assert upd.count(_old) == 2, upd.count(_old)
+upd = upd.replace(_old, '''                except ValueError:
+                    pass
+    except (OSError, ValueError):
+        pass
+''')
+upd = replace_once(upd, '''Path(sys.argv[1]).read_text(encoding="utf-8", errors="strict")''',
+                   '''Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")''', "1.11.1 д6: blocklist не в UTF-8")
+
+# Сводка ASN: ответ, заменённый кэшем из-за аномалии, не считается полученным от RIPEstat или ipverse.
+upd = replace_once(upd, '''  fetch_asn "$asn" "$fresh" && answered=1
+  asn_anomaly=0
+  if [ -s "$fresh" ] && ! growth_ok "$fresh" "$asn_cache" "$asn"; then asn_anomaly=1; fi
+''', '''  ripe_before=$SRC_RIPE; ipverse_before=$SRC_IPVERSE
+  fetch_asn "$asn" "$fresh" && answered=1
+  asn_anomaly=0
+  if [ -s "$fresh" ] && ! growth_ok "$fresh" "$asn_cache" "$asn"; then
+    asn_anomaly=1
+    if [ "$SRC_RIPE" -gt "$ripe_before" ]; then SRC_RIPE=$((SRC_RIPE-1))
+    elif [ "$SRC_IPVERSE" -gt "$ipverse_before" ]; then SRC_IPVERSE=$((SRC_IPVERSE-1)); fi
+  fi
+''', "1.11.1 д6: сводка ASN не считает отброшенный ответ")
+
+# Меню: адрес сети в API_ALLOW записывается обычным IPv4, если он пришёл как ::ffff:…; кэш версии без трейсбеков.
+menu = replace_once(menu, '''def network_text(network):
+    if network.prefixlen == network.max_prefixlen:
+        return str(network.network_address)
+    return str(network)''', '''def network_text(network):
+    if network.prefixlen == network.max_prefixlen:
+        address = network.network_address
+        return str(getattr(address, "ipv4_mapped", None) or address)  # ::ffff:a.b.c.d — это обычный IPv4
+    return str(network)''', "1.11.1 д6: network_text для ::ffff:")
+menu = replace_once(menu, '''    except (OSError, ValueError, AttributeError, TypeError):
+        return "", 0.0''', '''    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+        return "", 0.0''', "1.11.1 д6: кэш версии, RecursionError")
+menu = replace_once(menu, '''        return str(data.get("version", "")), float(data.get("checked", 0))''',
+                    '''        version = str(data.get("version", ""))
+        if not VERSION_RE.fullmatch(version):
+            version = ""  # не версия (в том числе число в тысячи цифр): как будто кэша нет
+        return version, float(data.get("checked", 0))''', "1.11.1 д6: кэш версии, проверка вида")
+menu = replace_once(menu, '''VERSION_RE = re.compile(r"\\d+\\.\\d+\\.\\d+")''', '''VERSION_RE = re.compile(r"\\d{1,6}\\.\\d{1,6}\\.\\d{1,6}")''', "1.11.1 д6: версия не длиннее 6 цифр в части")
+menu = replace_once(menu, '''DIRECTORY = Path("/opt/fw")
+TRUSTED = DIRECTORY / "trusted.txt"''', '''for _python_variable in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "PYTHONINSPECT"):
+    os.environ.pop(_python_variable, None)  # дочерние python3 (ufw и др.) не должны подхватить чужие модули
+
+DIRECTORY = Path("/opt/fw")
+TRUSTED = DIRECTORY / "trusted.txt"''', "1.11.1 д6: чистое окружение python у дочерних процессов")
+
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):
@@ -7427,6 +7593,25 @@ new_text = replace_once(new_text, '''  for path in "$MENU" "$SERVICE" "$TIMER" "
     case "${old_backup##*/}" in upgrade.????????) rm -rf -- "$old_backup" ;; esac
   done || true
 ''', "1.11.1 д5: не больше 10 копий отката")
+
+# ---- 1.11.1: по отчёту агента, день 6, установщик
+
+new_text = replace_once(new_text, '''umask 022
+FW_VERSION=''', '''umask 022
+unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT  # дочерние python3 (ufw и др.) не подхватят чужие модули
+FW_VERSION=''', "1.11.1 д6: чистое окружение python в установщике")
+new_text = replace_once(new_text, '''print(" ".join(str(n.network_address) if n.prefixlen == n.max_prefixlen else str(n) for n in networks))''',
+                        '''print(" ".join(str(getattr(n.network_address, "ipv4_mapped", None) or n.network_address) if n.prefixlen == n.max_prefixlen else str(n) for n in networks))''',
+                        "1.11.1 д6: адрес панели ::ffff: записывается как IPv4")
+new_text = replace_once(new_text, '''  ls -1dt /root/fw-rollbacks/upgrade.* 2>/dev/null | tail -n +11 | while IFS= read -r old_backup; do
+    case "${old_backup##*/}" in upgrade.????????) rm -rf -- "$old_backup" ;; esac
+  done || true
+''', '''  # Считаются только каталоги upgrade.XXXXXXXX (так их называет mktemp); только что созданная не удаляется, даже если у старых «будущее» время.
+  find /root/fw-rollbacks -maxdepth 1 -type d -regextype posix-extended -regex '.*/upgrade\\.[A-Za-z0-9]{8}' -printf '%T@ %p\\n' 2>/dev/null \\
+    | sort -rn | cut -d' ' -f2- | grep -vxF -- "$backup" | tail -n +10 | while IFS= read -r old_backup; do
+    rm -rf -- "$old_backup"
+  done || true
+''', "1.11.1 д6: копии отката: только свои каталоги, новая не удаляется")
 
 new_hashes = {}
 for key, marker in (("update", "FW_UPDATER_FILE"), ("menu", "FW_MENU_FILE"), ("seed", "FW_SEED_FILE")):

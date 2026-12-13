@@ -7798,7 +7798,7 @@ menu = replace_once(menu, 'input("Ссылка на файл списка в р�
     'input("Ссылка на файл списка в репозитории GitHub или на Raw-файл gist (Enter — отмена): ")', "gist: приглашение")
 upd = replace_once(upd, "SOURCE_SPEC='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+/[A-Za-z0-9._~+/-]+$'\n",
     "SOURCE_SPEC='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+/[A-Za-z0-9._~+/-]+$'\n"
-    "GIST_SPEC='^gist:[A-Za-z0-9-]+/[0-9a-f]{20,40}/[A-Za-z0-9._-]+$'\n", "gist: шаблон записи")
+    "GIST_SPEC='^gist:[A-Za-z0-9-]+/[0-9a-f]{4,40}/[A-Za-z0-9._-]+$'\n", "gist: шаблон записи")
 upd = replace_once(upd, '    if ! [[ "$spec" =~ $SOURCE_SPEC ]] || [[ "$spec" == *..* || "$spec" == *//* || "$spec" == */ ]]; then\n',
     '    if { ! [[ "$spec" =~ $SOURCE_SPEC ]] && ! [[ "$spec" =~ $GIST_SPEC ]]; } || [[ "$spec" == *..* || "$spec" == *//* || "$spec" == */ ]]; then\n',
     "gist: проверка записи")
@@ -7827,7 +7827,7 @@ menu = replace_once(menu, '        rf"https://(?:cdn|fastly)\\.jsdelivr\\.net/gh
     '                return spec\n', "gist: parse_source")
 menu = replace_once(menu, 'SOURCE_PATH = r"[A-Za-z0-9._~+-]+(?:/[A-Za-z0-9._~+-]+)*"\n',
     'SOURCE_PATH = r"[A-Za-z0-9._~+-]+(?:/[A-Za-z0-9._~+-]+)*"\n'
-    'GIST_OWNER = r"[A-Za-z0-9-]+"\nGIST_ID = r"[0-9a-f]{20,40}"\nGIST_FILE = r"[A-Za-z0-9._-]+"\n', "gist: шаблоны")
+    'GIST_OWNER = r"[A-Za-z0-9-]+"\nGIST_ID = r"[0-9a-f]{4,40}"\nGIST_FILE = r"[A-Za-z0-9._-]+"\n', "gist: шаблоны")
 menu = replace_once(menu, '    raise ValueError("нужна ссылка на файл в репозитории GitHub: адрес страницы файла или кнопки Raw. "\n                     "Ветки с «/» в имени и файлы из релизов не поддерживаются")',
     '    raise ValueError("нужна ссылка на файл в репозитории GitHub (страница файла или кнопка Raw) "\n'
     '                     "или на файл gist: ссылка Raw вида gist.githubusercontent.com/владелец/id/raw/файл. "\n'

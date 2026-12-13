@@ -141,6 +141,20 @@ class GistNames(unittest.TestCase):
         self.assertNotIn("jsDelivr", str(caught.exception))
 
 
+class OldNumericGistIds(unittest.TestCase):
+    """Старые gist имеют короткий числовой id: он принимается и в обновлялке, и в меню."""
+
+    def test_updater(self):
+        out = run_updater("r11_oldid", dry=True, TEST_SOURCES="gist:sngvy/1234567/blacklist.txt")
+        self.assertNotIn("некорректная запись", out)
+
+    def test_menu(self):
+        menu = load_menu()
+        self.assertEqual(menu.parse_source("https://gist.githubusercontent.com/sngvy/1234567/raw/a.txt"), "gist:sngvy/1234567/a.txt")
+        with self.assertRaises(ValueError):
+            menu.parse_source("gist:sngvy/zz/a.txt")
+
+
 class MenuArguments(unittest.TestCase):
     """№9: неизвестный аргумент даёт код 2 и не от root."""
 

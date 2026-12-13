@@ -474,7 +474,7 @@ PY
 SCAN_NAMES=()
 for spec in "${SCAN_FILES[@]}"; do SCAN_NAMES+=("${spec##*/}"); done
 SOURCE_SPEC='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+/[A-Za-z0-9._~+/-]+$'
-GIST_SPEC='^gist:[A-Za-z0-9-]+/[0-9a-f]{20,40}/[A-Za-z0-9._-]+$'
+GIST_SPEC='^gist:[A-Za-z0-9-]+/[0-9a-f]{4,40}/[A-Za-z0-9._-]+$'
 custom_total=0
 if [ -f "$DIR/sources.txt" ]; then
   while IFS= read -r spec; do
@@ -1616,7 +1616,7 @@ ERROR_LOG = DIRECTORY / "errors.log"
 SOURCE_NAME = r"[A-Za-z0-9._-]+"
 SOURCE_PATH = r"[A-Za-z0-9._~+-]+(?:/[A-Za-z0-9._~+-]+)*"
 GIST_OWNER = r"[A-Za-z0-9-]+"
-GIST_ID = r"[0-9a-f]{20,40}"
+GIST_ID = r"[0-9a-f]{4,40}"
 GIST_FILE = r"[A-Za-z0-9._-]+"
 PRESETS = {
     "skipa": "RU-сканеры (Skipa)",
@@ -8652,8 +8652,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '7518c84154c53dd75e7e05fb05314f8bdb6f9cd03f6f9fb82454b0f5cad36767' "$stage/update-fw.sh" \
-    '279113e4f77233501c62ae180845fe969a9d18b830d380904fede37f91d3329f' "$stage/fw-menu" \
+    '968ab84eb826a9103708bbeeccd9e9cb9e8bb2bb04ae3ea46c1dd253c64a6832' "$stage/update-fw.sh" \
+    'd771c7eeaafb9840c7c2a60cdb7e492f3c2e92e9256219c856aae54882044acc' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

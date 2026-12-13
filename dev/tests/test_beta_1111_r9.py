@@ -232,12 +232,19 @@ class MenuOutputAndArguments(unittest.TestCase):
         self.assertIn("status=0", result.stdout)
 
     def test_ctrl_c_is_quiet(self):
-        code = ("import signal, subprocess, sys, time; "
-                f"p = subprocess.Popen([sys.executable, '-I', {str(MENU_PATH)!r}, '--refresh-latest'], stderr=subprocess.PIPE, "
-                "preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)); time.sleep(0.2); p.send_signal(signal.SIGINT); "
-                "print(p.communicate(timeout=30)[1].decode())")
-        result = subprocess.run(["python3", "-c", code], text=True, capture_output=True, timeout=60)
+        # Ctrl+C приходит в самой работе меню (не в момент запуска интерпретатора): без трассировки, код 130.
+        code = ("import runpy, subprocess, sys\n"
+                f"sys.argv = ['fw-menu', '--refresh-latest']\n"
+                "def interrupted(*args, **kwargs):\n"
+                "    raise KeyboardInterrupt\n"
+                "subprocess.run = interrupted\n"
+                "import urllib.request\n"
+                "urllib.request.urlopen = interrupted\n"
+                f"runpy.run_path({str(MENU_PATH)!r}, run_name='__main__')\n")
+        result = subprocess.run(["python3", "-I", "-c", code], text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 130, result.stderr[-300:])
         self.assertNotIn("KeyboardInterrupt", result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
 
 
 class PanelAddressInTheInstaller(unittest.TestCase):

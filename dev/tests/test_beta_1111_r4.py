@@ -397,8 +397,8 @@ class TerminalSafetyAgain(unittest.TestCase):
 class SmallThings(unittest.TestCase):
     def test_junk_in_trusted_names_the_file(self):
         text = run_updater("r4_junk_named", TEST_TRUSTED="hello world")
-        self.assertIn("в trusted.txt или trusted.local.txt", text)
-        self.assertIn("hello world", text)
+        self.assertIn("trusted.txt и trusted.local.txt", text)
+        self.assertIn("helloworld", text)
 
     def test_removing_rules_also_stops_the_blocklist_timer(self):
         menu = load_menu()

@@ -7839,6 +7839,105 @@ menu = replace_once(menu, '    repo, _, rest = spec.partition("@")\n    for url 
     '        urls = (f"https://gist.githubusercontent.com/{owner_id}/raw/{name}",)\n'
     '    for url in urls:\n', "gist: fetch_source")
 
+# --- 1.11.1 д11: находки прогона агента ---
+# №8: лишние аргументы update-fw.sh
+upd = replace_once(upd, 'case "${1:-}" in\n  ""|--dry|--blocklist|--blocklist-cache|--watchdog) ;;\n  *) echo "Неизвестный аргумент: $1 (допустимы: --dry, --blocklist, --blocklist-cache, --watchdog)" >&2; exit 2 ;;\nesac\n',
+    'case "$#:${1:-}" in\n  0:|1:--dry|1:--blocklist|1:--blocklist-cache|1:--watchdog) ;;\n  *) echo "Неизвестный аргумент: $* (допустим один из: --dry, --blocklist, --blocklist-cache, --watchdog)" >&2; exit 2 ;;\nesac\n'
+    '# Юникодные пробелы (неразрывный, узкий, ideographic и т. п.) в LAN_ALLOW, API_ALLOW и GEO_PORTS разделяют записи, как обычный пробел.\n'
+    'UNI_SPACES=($\'\\xc2\\xa0\' $\'\\xe1\\x9a\\x80\' $\'\\xe2\\x80\\x80\' $\'\\xe2\\x80\\x81\' $\'\\xe2\\x80\\x82\' $\'\\xe2\\x80\\x83\' $\'\\xe2\\x80\\x84\' $\'\\xe2\\x80\\x85\' $\'\\xe2\\x80\\x86\' $\'\\xe2\\x80\\x87\' $\'\\xe2\\x80\\x88\' $\'\\xe2\\x80\\x89\' $\'\\xe2\\x80\\x8a\' $\'\\xe2\\x80\\xaf\' $\'\\xe2\\x81\\x9f\' $\'\\xe3\\x80\\x80\')\n'
+    'unispace() { local s=$1 sp; for sp in "${UNI_SPACES[@]}"; do s=${s//"$sp"/ }; done; printf \'%s\' "$s"; }\n', "д11 №8 №4: аргументы и unispace")
+upd = replace_once(upd, "  raw=${raw//[$'\\t\\r\\n']/ }\n", "  raw=$(unispace \"$raw\"); raw=${raw//[$'\\t\\r\\n']/ }\n", "д11 №4: порты")
+# №2: extra.txt идёт дальше в нормализованном виде
+upd = replace_once(upd, 'clean "$DIR/extra.txt" >> "$TMP/scan_raw" 2>/dev/null\nnormalize_scanners "$TMP/scan_raw" "$TMP/scan_normalized" || fail_keep "список сканеров некорректен"\n',
+    'if [ -f "$DIR/extra.txt" ]; then cat "$TMP/extra_chk4" "$TMP/extra_chk6" >> "$TMP/scan_raw"; fi\n'
+    'if ! normalize_scanners "$TMP/scan_raw" "$TMP/scan_normalized" 2> "$TMP/norm.err"; then\n'
+    '  fail_keep "список сканеров некорректен: $(head -c 300 "$TMP/norm.err" 2>/dev/null)"\n'
+    'fi\n'
+    '[ ! -s "$TMP/norm.err" ] || cat "$TMP/norm.err" >&2\n', "д11 №2: extra.txt")
+# №3: trusted и LAN_ALLOW проверяются до пересечений
+upd = replace_once(upd, 'printf \'%s\\n\' "$LAN_ALLOW" | tr \' ,\\t\' \'\\n\\n\\n\' > "$TMP/lan_raw"\n{ unmap_hex < "$TMP/lan_raw"; cat "$TMP/ddns_ips"; debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null | LC_ALL=C sed -E \'s/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//\' | unmap_hex; } > "$TMP/protected_raw"\n',
+    'printf \'%s\\n\' "$(unispace "$LAN_ALLOW")" | tr \' ,\\t\' \'\\n\\n\\n\' > "$TMP/lan_raw"\n'
+    'debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" "$TMP/ddns_ips" 2>/dev/null > "$TMP/tr_raw"\n'
+    'split_addrs "$TMP/tr_raw" "$TMP/tr4" "$TMP/tr6" "trusted.txt и trusted.local.txt" 1\n'
+    'split_addrs "$TMP/lan_raw" "$TMP/lan4" "$TMP/lan6" LAN_ALLOW 0\n'
+    'cat "$TMP/tr4" "$TMP/tr6" "$TMP/lan4" "$TMP/lan6" > "$TMP/protected_raw"\n', "д11 №3: порядок проверок")
+upd = replace_once(upd, '# 3. Trusted: общий + локальный\ndebom "$DIR/trusted.txt" "$DIR/trusted.local.txt" "$TMP/ddns_ips" 2>/dev/null > "$TMP/tr_raw"\nsplit_addrs "$TMP/tr_raw" "$TMP/tr4" "$TMP/tr6" "trusted.txt и trusted.local.txt" 1\nsplit_addrs "$TMP/lan_raw" "$TMP/lan4" "$TMP/lan6" LAN_ALLOW 0\n',
+    '# 3. Trusted и LAN_ALLOW разобраны выше, до проверки пересечений\n', "д11 №3: убран повтор")
+upd = replace_once(upd, 'echo "$API_ALLOW" | tr \' ,\\t\' \'\\n\\n\\n\' > "$TMP/api_raw"\n',
+    'printf \'%s\\n\' "$(unispace "$API_ALLOW")" | tr \' ,\\t\' \'\\n\\n\\n\' > "$TMP/api_raw"\n', "д11 №4: API_ALLOW")
+# №5: gist: файл «.»
+upd = replace_once(upd, '[[ "$spec" == *..* || "$spec" == *//* || "$spec" == */ ]]; then\n      fail_keep "некорректная запись в sources.txt: $spec"',
+    '[[ "$spec" == *..* || "$spec" == *//* || "$spec" == */ || "${spec##*/}" == . ]]; then\n      fail_keep "некорректная запись в sources.txt: $spec"', "д11 №5: gist .")
+
+# меню
+menu = replace_once(menu, '        match = re.fullmatch(pattern, value)\n        if match:\n            spec = f"gist:{match[1]}/{match[2]}/{match[3]}"\n',
+    '        match = re.fullmatch(pattern, value)\n        if match:\n'
+    '            if match[3] in (".", "..") or re.fullmatch(r"[0-9a-f]{40}", match[3]):\n'
+    '                raise ValueError("в ссылке нет имени файла: открой gist и нажми Raw у нужного файла")\n'
+    '            spec = f"gist:{match[1]}/{match[2]}/{match[3]}"\n', "д11 №5 №6: имя файла gist")
+menu = replace_once(menu, '    raise ValueError("список не скачался ни с GitHub, ни с зеркал jsDelivr. Проверь ссылку и ветку")',
+    '    if spec.startswith("gist:"):\n'
+    '        raise ValueError("файл не скачался с gist.githubusercontent.com: проверь владельца, id и имя файла (с учётом регистра)")\n'
+    '    raise ValueError("список не скачался ни с GitHub, ни с зеркал jsDelivr. Проверь ссылку и ветку")', "д11 №7: текст ошибки gist")
+menu = replace_once(menu, '    for port in sorted(geo_ports - result["listening"] - set(result["published"])):\n        findings.append(f"Порт {port} есть в геофильтре, но его никто не слушает.")\n',
+    '    idle = sorted(geo_ports - result["listening"] - set(result["published"]))\n'
+    '    index = 0\n'
+    '    while index < len(idle):\n'
+    '        end = index\n'
+    '        while end + 1 < len(idle) and idle[end + 1] == idle[end] + 1:\n'
+    '            end += 1\n'
+    '        if end == index:\n'
+    '            findings.append(f"Порт {idle[index]} есть в геофильтре, но его никто не слушает.")\n'
+    '        else:\n'
+    '            findings.append(f"Порты {idle[index]}–{idle[end]} ({end - index + 1} шт.) есть в геофильтре, но их никто не слушает.")\n'
+    '        index = end + 1\n', "д11 №10: диапазоны в профиле")
+menu = replace_once(menu, '    if os.geteuid() != 0:\n        raise SystemExit("Запусти fw-menu от root.")\n    if len(sys.argv) == 3 and sys.argv[1] == "--rollback"',
+    '    args = sys.argv[1:]\n'
+    '    known_arguments = (["--ssh-password-restore"], ["--ssh-key-sweep"], ["--motd"], ["--ensure-motd"], ["--refresh-latest"],\n'
+    '                       ["--check-proxy"], ["--profile"], ["--suggest"])\n'
+    '    if args and args not in known_arguments and not (\n'
+    '            len(args) == 2 and args[0] == "--rollback" and re.fullmatch(r"[0-9a-f]{32}", args[1])):\n'
+    '        refuse_unknown_argument()\n'
+    '    if os.geteuid() != 0:\n        raise SystemExit("Запусти fw-menu от root.")\n    if len(sys.argv) == 3 and sys.argv[1] == "--rollback"', "д11 №9: порядок проверок")
+menu = replace_once(menu, '    if sys.argv[1:]:\n        print(f"Неизвестный аргумент: {clean_text(\' \'.join(sys.argv[1:])[:60])}. Без аргументов открывается меню; для мониторинга: fw-menu --check, версия: fw-menu --version", file=sys.stderr)\n        raise SystemExit(2)\n',
+    '    if sys.argv[1:]:\n        refuse_unknown_argument()\n', "д11 №9: общий вызов")
+menu = replace_once(menu, 'def main():\n    if sys.argv[1:] == ["--check"]:',
+    'def refuse_unknown_argument():\n'
+    '    print(f"Неизвестный аргумент: {clean_text(\' \'.join(sys.argv[1:])[:60])}. Без аргументов открывается меню; для мониторинга: fw-menu --check, версия: fw-menu --version", file=sys.stderr)\n'
+    '    raise SystemExit(2)\n\n\n'
+    'def main():\n    if sys.argv[1:] == ["--check"]:', "д11 №9: функция")
+# кэш версии: ошибка записи не даёт трассировку
+menu = replace_once(menu, '    save_latest_cache(version, time.time())\n\n\ndef motd_notice():',
+    '    try:\n        save_latest_cache(version, time.time())\n    except OSError:\n        pass\n\n\ndef motd_notice():', "д11: кэш версии не падает")
+# №1: откат со своими gist-записями
+menu = replace_once(menu, 'def rollback_local():\n',
+    'def gist_sources():\n'
+    '    return [value for value in entries(SOURCES) if value.startswith("gist:")]\n\n\n'
+    'def refuse_gist_rollback(version):\n'
+    '    found = gist_sources()\n'
+    '    if not found:\n'
+    '        return False\n'
+    '    print(f"В sources.txt есть записи gist:, а версия {version} их не понимает и остановит каждое обновление правил:")\n'
+    '    for value in found:\n'
+    '        print(f"  {value}")\n'
+    '    print("Удали их (Настроить блокировки → Удалить ручные IP, подсети, ASN или свои списки) и повтори откат.")\n'
+    '    return True\n\n\n'
+    'def rollback_local():\n', "д11 №1: помощники отката")
+menu = replace_once(menu, '    backup = backups[index]\n    answer = input("Вернуть скрипты из этой копии?',
+    '    backup = backups[index]\n'
+    '    try:\n'
+    '        knows_gist = b"GIST_SPEC=" in (backup / "update-fw.sh").read_bytes()\n'
+    '    except OSError:\n'
+    '        knows_gist = False\n'
+    '    if not knows_gist and refuse_gist_rollback(backup_version(backup)):\n'
+    '        return\n'
+    '    answer = input("Вернуть скрипты из этой копии?', "д11 №1: локальный откат")
+menu = replace_once(menu, '    version = choices[index]["version"]\n    if version_key(version) < version_key(FW_VERSION):\n',
+    '    version = choices[index]["version"]\n'
+    '    if version_key(version) < version_key("1.11.1") and refuse_gist_rollback(version):\n'
+    '        return\n'
+    '    if version_key(version) < version_key(FW_VERSION):\n', "д11 №1: откат с GitHub")
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):

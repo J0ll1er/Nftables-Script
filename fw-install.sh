@@ -89,10 +89,13 @@ cat > "$stage/update-fw.sh" <<'FW_UPDATER_FILE'
 set -u
 # Окружение меню не должно подмешивать чужие модули в python3 обновлялки.
 unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONINSPECT
-case "${1:-}" in
-  ""|--dry|--blocklist|--blocklist-cache|--watchdog) ;;
-  *) echo "Неизвестный аргумент: $1 (допустимы: --dry, --blocklist, --blocklist-cache, --watchdog)" >&2; exit 2 ;;
+case "$#:${1:-}" in
+  0:|1:--dry|1:--blocklist|1:--blocklist-cache|1:--watchdog) ;;
+  *) echo "Неизвестный аргумент: $* (допустим один из: --dry, --blocklist, --blocklist-cache, --watchdog)" >&2; exit 2 ;;
 esac
+# Юникодные пробелы (неразрывный, узкий, ideographic и т. п.) в LAN_ALLOW, API_ALLOW и GEO_PORTS разделяют записи, как обычный пробел.
+UNI_SPACES=($'\xc2\xa0' $'\xe1\x9a\x80' $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83' $'\xe2\x80\x84' $'\xe2\x80\x85' $'\xe2\x80\x86' $'\xe2\x80\x87' $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a' $'\xe2\x80\xaf' $'\xe2\x81\x9f' $'\xe3\x80\x80')
+unispace() { local s=$1 sp; for sp in "${UNI_SPACES[@]}"; do s=${s//"$sp"/ }; done; printf '%s' "$s"; }
 DIR=/opt/fw
 CACHE=$DIR/fw.nft
 SCAN_CACHE=$DIR/scanner-cache
@@ -475,7 +478,7 @@ GIST_SPEC='^gist:[A-Za-z0-9-]+/[0-9a-f]{20,40}/[A-Za-z0-9._-]+$'
 custom_total=0
 if [ -f "$DIR/sources.txt" ]; then
   while IFS= read -r spec; do
-    if { ! [[ "$spec" =~ $SOURCE_SPEC ]] && ! [[ "$spec" =~ $GIST_SPEC ]]; } || [[ "$spec" == *..* || "$spec" == *//* || "$spec" == */ ]]; then
+    if { ! [[ "$spec" =~ $SOURCE_SPEC ]] && ! [[ "$spec" =~ $GIST_SPEC ]]; } || [[ "$spec" == *..* || "$spec" == *//* || "$spec" == */ || "${spec##*/}" == . ]]; then
       fail_keep "некорректная запись в sources.txt: $spec"
     fi
     digest=$(printf '%s' "$spec" | sha256sum) || fail_keep "не посчитался отпечаток записи $spec"
@@ -1124,8 +1127,11 @@ if [ "$asn_total" -gt 0 ]; then
   if [ "$asn_warn" = 1 ]; then logline "WARN: $asn_line"; fi
 fi
 if [ -f "$DIR/extra.txt" ]; then split_addrs "$DIR/extra.txt" "$TMP/extra_chk4" "$TMP/extra_chk6" extra.txt 0; fi
-clean "$DIR/extra.txt" >> "$TMP/scan_raw" 2>/dev/null
-normalize_scanners "$TMP/scan_raw" "$TMP/scan_normalized" || fail_keep "список сканеров некорректен"
+if [ -f "$DIR/extra.txt" ]; then cat "$TMP/extra_chk4" "$TMP/extra_chk6" >> "$TMP/scan_raw"; fi
+if ! normalize_scanners "$TMP/scan_raw" "$TMP/scan_normalized" 2> "$TMP/norm.err"; then
+  fail_keep "список сканеров некорректен: $(head -c 300 "$TMP/norm.err" 2>/dev/null)"
+fi
+[ ! -s "$TMP/norm.err" ] || cat "$TMP/norm.err" >&2
 # DDNS: DDNS-адреса из trusted*.txt превращаются в IP. Ответ принимается только из глобальных адресов,
 # не больше 8 на DDNS-адрес; при сбое DNS берётся кэш не старше DDNS_CACHE_HOURS часов.
 DDNS_CACHE_HOURS="${DDNS_CACHE_HOURS:-72}"
@@ -1230,8 +1236,11 @@ PY_DDNS
 }
 ddns_resolve
 # Исключить из внешних блокировок сети, которые затрагивают доверенные или LAN.
-printf '%s\n' "$LAN_ALLOW" | tr ' ,\t' '\n\n\n' > "$TMP/lan_raw"
-{ unmap_hex < "$TMP/lan_raw"; cat "$TMP/ddns_ips"; debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null | LC_ALL=C sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' | unmap_hex; } > "$TMP/protected_raw"
+printf '%s\n' "$(unispace "$LAN_ALLOW")" | tr ' ,\t' '\n\n\n' > "$TMP/lan_raw"
+debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" "$TMP/ddns_ips" 2>/dev/null > "$TMP/tr_raw"
+split_addrs "$TMP/tr_raw" "$TMP/tr4" "$TMP/tr6" "trusted.txt и trusted.local.txt" 1
+split_addrs "$TMP/lan_raw" "$TMP/lan4" "$TMP/lan6" LAN_ALLOW 0
+cat "$TMP/tr4" "$TMP/tr6" "$TMP/lan4" "$TMP/lan6" > "$TMP/protected_raw"
 if ! removed=$(python3 -I - "$TMP/scan_normalized" "$TMP/protected_raw" 2>"$TMP/overlap.err" <<'PY'
 import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 import ipaddress
@@ -1272,13 +1281,10 @@ PY
 [ "$removed" -eq 0 ] || note "INFO: из списков сканеров удалено пересечений с trusted/LAN_ALLOW: $removed"
 split "$TMP/scan_normalized" "$TMP/sc4" "$TMP/sc6"
 
-# 3. Trusted: общий + локальный
-debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" "$TMP/ddns_ips" 2>/dev/null > "$TMP/tr_raw"
-split_addrs "$TMP/tr_raw" "$TMP/tr4" "$TMP/tr6" "trusted.txt и trusted.local.txt" 1
-split_addrs "$TMP/lan_raw" "$TMP/lan4" "$TMP/lan6" LAN_ALLOW 0
+# 3. Trusted и LAN_ALLOW разобраны выше, до проверки пересечений
 
 # 4. API-доступ
-echo "$API_ALLOW" | tr ' ,\t' '\n\n\n' > "$TMP/api_raw"
+printf '%s\n' "$(unispace "$API_ALLOW")" | tr ' ,\t' '\n\n\n' > "$TMP/api_raw"
 split_addrs "$TMP/api_raw" "$TMP/ap4" "$TMP/ap6" API_ALLOW 0 4 7
 if [ -n "$API_PORTS" ] && [ ! -s "$TMP/ap4" ] && [ ! -s "$TMP/ap6" ]; then
   fail_keep "API_PORTS задан, а API_ALLOW пустой — так закрылся бы доступ панели"
@@ -1323,7 +1329,7 @@ norm_ports() {
   local name=$1 raw=${!1} token low high out="" part bad="" whole_port
   local -a tokens
   [ -n "$raw" ] || return 0
-  raw=${raw//[$'\t\r\n']/ }
+  raw=$(unispace "$raw"); raw=${raw//[$'\t\r\n']/ }
   case "$raw" in
     *[!0-9A-Za-z\ ,._+-]*) fail_keep "в $name есть недопустимые символы (кавычки, «/» и т. п.): пишите порты через пробел десятичными числами, например «443 8443»" ;;
   esac
@@ -1985,6 +1991,8 @@ def parse_source(value):
     for pattern in gist:
         match = re.fullmatch(pattern, value)
         if match:
+            if match[3] in (".", "..") or re.fullmatch(r"[0-9a-f]{40}", match[3]):
+                raise ValueError("в ссылке нет имени файла: открой gist и нажми Raw у нужного файла")
             spec = f"gist:{match[1]}/{match[2]}/{match[3]}"
             if ".." not in spec:
                 return spec
@@ -2014,6 +2022,8 @@ def fetch_source(spec):
             capture_output=True, check=False)
         if result.returncode == 0:
             return result.stdout.decode("utf-8-sig")
+    if spec.startswith("gist:"):
+        raise ValueError("файл не скачался с gist.githubusercontent.com: проверь владельца, id и имя файла (с учётом регистра)")
     raise ValueError("список не скачался ни с GitHub, ни с зеркал jsDelivr. Проверь ссылку и ветку")
 
 
@@ -2409,8 +2419,17 @@ def profile_findings(result, geo_ports, api_ports, hook="input"):
     for port in sorted(result["suggested"] - geo_ports):
         owners = sorted({e["name"] for e in result["entries"] if e["port"] == port})
         findings.append(f"Порт {port} ({', '.join(owners)}) принимает подключения снаружи, но в геофильтре его нет.")
-    for port in sorted(geo_ports - result["listening"] - set(result["published"])):
-        findings.append(f"Порт {port} есть в геофильтре, но его никто не слушает.")
+    idle = sorted(geo_ports - result["listening"] - set(result["published"]))
+    index = 0
+    while index < len(idle):
+        end = index
+        while end + 1 < len(idle) and idle[end + 1] == idle[end] + 1:
+            end += 1
+        if end == index:
+            findings.append(f"Порт {idle[index]} есть в геофильтре, но его никто не слушает.")
+        else:
+            findings.append(f"Порты {idle[index]}–{idle[end]} ({end - index + 1} шт.) есть в геофильтре, но их никто не слушает.")
+        index = end + 1
     if 80 in geo_ports:
         findings.append("Порт 80 в геофильтре: проверка Let's Encrypt приходит из-за границы, продление сертификата сломается.")
     if result["published"] and hook != "prerouting":
@@ -5407,7 +5426,10 @@ def refresh_latest_version():
             version = releases[0]["version"]
     except OSError:
         pass
-    save_latest_cache(version, time.time())
+    try:
+        save_latest_cache(version, time.time())
+    except OSError:
+        pass
 
 
 def motd_notice():
@@ -6536,6 +6558,8 @@ def rollback_remote():
     if index is None:
         return
     version = choices[index]["version"]
+    if version_key(version) < version_key("1.11.1") and refuse_gist_rollback(version):
+        return
     if version_key(version) < version_key(FW_VERSION):
         print("Старая версия может не знать новых настроек (например LAN_ALLOW, CONFIRM_TIMEOUT): "
               "они останутся в настройках, но защиты не дадут.")
@@ -6572,6 +6596,21 @@ def restore_file(source, target, mode):
         Path(temp).unlink(missing_ok=True)
 
 
+def gist_sources():
+    return [value for value in entries(SOURCES) if value.startswith("gist:")]
+
+
+def refuse_gist_rollback(version):
+    found = gist_sources()
+    if not found:
+        return False
+    print(f"В sources.txt есть записи gist:, а версия {version} их не понимает и остановит каждое обновление правил:")
+    for value in found:
+        print(f"  {value}")
+    print("Удали их (Настроить блокировки → Удалить ручные IP, подсети, ASN или свои списки) и повтори откат.")
+    return True
+
+
 def rollback_local():
     backups = local_backups()
     if not backups:
@@ -6585,6 +6624,12 @@ def rollback_local():
     if index is None:
         return
     backup = backups[index]
+    try:
+        knows_gist = b"GIST_SPEC=" in (backup / "update-fw.sh").read_bytes()
+    except OSError:
+        knows_gist = False
+    if not knows_gist and refuse_gist_rollback(backup_version(backup)):
+        return
     answer = input("Вернуть скрипты из этой копии? Правила и настройки не изменятся. Введи «да»: ")
     if answer.strip().casefold() != "да":
         return
@@ -6700,6 +6745,11 @@ def show_menu(title, entries, exit_label="Назад"):
             print(f"Ошибка: {clean_text(str(error))}")
 
 
+def refuse_unknown_argument():
+    print(f"Неизвестный аргумент: {clean_text(' '.join(sys.argv[1:])[:60])}. Без аргументов открывается меню; для мониторинга: fw-menu --check, версия: fw-menu --version", file=sys.stderr)
+    raise SystemExit(2)
+
+
 def main():
     if sys.argv[1:] == ["--check"]:
         if os.geteuid() != 0:
@@ -6709,6 +6759,12 @@ def main():
     if sys.argv[1:] == ["--version"]:
         print(FW_VERSION)
         return
+    args = sys.argv[1:]
+    known_arguments = (["--ssh-password-restore"], ["--ssh-key-sweep"], ["--motd"], ["--ensure-motd"], ["--refresh-latest"],
+                       ["--check-proxy"], ["--profile"], ["--suggest"])
+    if args and args not in known_arguments and not (
+            len(args) == 2 and args[0] == "--rollback" and re.fullmatch(r"[0-9a-f]{32}", args[1])):
+        refuse_unknown_argument()
     if os.geteuid() != 0:
         raise SystemExit("Запусти fw-menu от root.")
     if len(sys.argv) == 3 and sys.argv[1] == "--rollback" and re.fullmatch(r"[0-9a-f]{32}", sys.argv[2]):
@@ -6743,8 +6799,7 @@ def main():
         show_suggestion()
         return
     if sys.argv[1:]:
-        print(f"Неизвестный аргумент: {clean_text(' '.join(sys.argv[1:])[:60])}. Без аргументов открывается меню; для мониторинга: fw-menu --check, версия: fw-menu --version", file=sys.stderr)
-        raise SystemExit(2)
+        refuse_unknown_argument()
     safe_sweep()
     ensure_motd_notice()
     entries = (
@@ -8597,8 +8652,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    'c8ac5a59008a7daa26b3c6804ed500c86e26b4b82bad1a3df19e39c2278e7c18' "$stage/update-fw.sh" \
-    'a7df565f5ec511b51f938cddc52db9281fb7fe4197b6b52c623a9ff4db155701' "$stage/fw-menu" \
+    '7518c84154c53dd75e7e05fb05314f8bdb6f9cd03f6f9fb82454b0f5cad36767' "$stage/update-fw.sh" \
+    '279113e4f77233501c62ae180845fe969a9d18b830d380904fede37f91d3329f' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

@@ -140,7 +140,7 @@ class UpdaterLimits(unittest.TestCase):
         result = subprocess.run(["bash", str(ROOT / "tests/run_updater.sh"), "trusted_garbage", "--dry"],
                                 cwd=ROOT, env=env, text=True, capture_output=True, check=True)
         self.assertIn("код возврата: 1", result.stdout)
-        self.assertIn("не удалось проверить пересечения", result.stdout + result.stderr)
+        self.assertIn("trusted.txt и trusted.local.txt: «not_a_host!»", result.stdout + result.stderr)
 
     def test_too_wide_ru_network_is_rejected(self):
         # Подменённая база с тем же числом строк, но 0.0.0.0/1 внутри, отключила бы геофильтр.
@@ -202,12 +202,12 @@ class UpdaterLimits(unittest.TestCase):
         # Находка 6: ручная правка trusted.txt на 0.0.0.0/0 открывала бы сервер всем.
         output = self.run_failing("trusted_zero", TEST_TRUSTED="0.0.0.0/0")
         self.assertIn("ИТОГ: ОШИБКА", output)
-        self.assertIn("слишком широкая сеть", output)
+        self.assertIn("слишком широкая", output)
 
     def test_lan_allow_too_wide_is_refused(self):
         output = self.run_failing("lan_wide", TEST_LAN="::/0")
         self.assertIn("ИТОГ: ОШИБКА", output)
-        self.assertIn("слишком широкая сеть", output)
+        self.assertIn("LAN_ALLOW: сеть «::/0» (запись 1) слишком широкая", output)
 
     def test_ordinary_corporate_network_in_trusted_is_fine(self):
         output, _ = self.run_case("trusted_slash8", TEST_TRUSTED="10.0.0.0/8")

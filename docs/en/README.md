@@ -1,12 +1,12 @@
 # Nftables-Script
 
-[Русская версия](README.md)
+[Русская версия](../../README.md)
 
 A simple nftables firewall for a VPN server with a menu in Russian. It drops scanners, bots and "departmental" networks, and lets only visitors from Russia reach the chosen ports (usually `443`). Installs with a single command and updates its lists by itself.
 
-<img src="docs/img/menu.png" width="604" alt="The fw-menu main menu">
+<img src="img/menu.png" width="604" alt="The fw-menu main menu">
 
-> The menu itself is in Russian: item names below are translated, and the on-screen wording is given in quotes where it helps to find it.
+> The program itself speaks Russian. The screenshots in this README are translated into English by hand (real captures with the text replaced), so on your server you will see the Russian original. In the text below the Russian wording is given where you have to type or find it, e.g. `да` (yes).
 
 **Contents:** [Thanks](#thanks) · [Why](#why) · [What it does](#what-it-does) · [How it works](#how-it-works) · [Requirements](#requirements) · [Installation](#installation) · [Menu](#the-fw-menu-menu) · [SSH](#ssh) · [Commands](#commands) · [Settings](#settings) · [Updating and removing](#updating-disabling-removing) · [Lost access](#lost-access-or-your-ip-changed) · [Limitations](#limitations) · [Monitoring](#monitoring)
 
@@ -30,7 +30,7 @@ Any server on the internet is constantly probed: attackers look for open ports a
 | **SSH help** | Creates a key, helps to disable the password, limits the connection rate |
 | **"Who is knocking"** | Shows the dropped addresses, ports and owners |
 
-<img src="docs/img/kto-stuchitsya.png" width="900" alt="The «Кто стучится» (Who is knocking) screen: ports, owners and the most active addresses">
+<img src="img/kto-stuchitsya.png" width="900" alt="The «Who is knocking» screen: ports, owners and the most active addresses">
 
 ## How it works
 
@@ -84,11 +84,11 @@ The address you logged in from over SSH is added to the trusted ones. **The rule
 
 **5. Check access within 60 seconds** (open the panel, connect with a client, log in over SSH in a new window) and enter `да` (yes).
 
-<img src="docs/img/apply-ok.gif" width="900" alt="Applying the rules with confirmation: the result is «all OK»">
+<img src="img/apply-ok.gif" width="900" alt="Applying the rules with confirmation: the result is «all OK»">
 
 You are done if you see `ИТОГ: ВСЁ В ПОРЯДКЕ` ("RESULT: ALL OK"). After that, the lists update by themselves once a day. If you did not confirm, or the server rebooted: the rules **roll back by themselves**.
 
-<img src="docs/img/apply-cancel.gif" width="900" alt="Applying without confirmation: the previous rules come back">
+<img src="img/apply-cancel.gif" width="900" alt="Applying without confirmation: the previous rules come back">
 
 | Result | What it means |
 | --- | --- |
@@ -112,13 +112,13 @@ The frame at the top shows: whether the rules are loaded, how the last update en
 | **5. Versions and update** | What is new, update, rollback |
 | **6. Disable or remove** | Remove the rules, uninstall the script |
 
-<img src="docs/img/status.png" width="893" alt="The «Firewall status» screen">
+<img src="img/status.png" width="893" alt="The «Firewall status» screen">
 
 ### Trusted addresses (2 → 1)
 
 A trusted address bypasses the geo filter and the block lists. The exception: the management port lets in only its own list. Enter them separated by spaces: `ip`, `ip/24`, a DDNS name or `ssh` (the address of the current connection). Addresses added by the installer are marked with a date. You can also write your own into `/opt/fw/trusted.local.txt`, one per line.
 
-<img src="docs/img/access.png" width="604" alt="The «Configure access» menu">
+<img src="img/access.png" width="604" alt="The «Configure access» menu">
 
 > ⚠️ Entries **are not removed by themselves**. Your provider changes your IP and the old one goes to someone else, and a "grey" address or a proxy exit is used by many people at once. Such an outsider gets your rights. Do not keep dynamic and shared addresses longer than needed.
 
@@ -143,7 +143,7 @@ Everything except blocklist.de is turned on only by you.
 
 **SSH key (2 → 6 → 1).** The server creates an ed25519 key, adds the public part to `authorized_keys` and shows the private one with a ready `scp` command: address, port and user are already filled in. Copy the key to your computer or to Termius. The private part is deleted from the server after the first login with this key, or after a day without a login. Until then it can be shown again. The same place has the list of keys (where logins came from, whether online now, successful logins in the last day) and deletion.
 
-<img src="docs/img/ssh-keys.png" width="740" alt="The list of SSH keys and successful logins in the last day">
+<img src="img/ssh-keys.png" width="740" alt="The list of SSH keys and successful logins in the last day">
 
 **Password login (2 → 6 → 5 and 6).** It is disabled only if you are logged in by key right now. Then log in by key in a second window and confirm: without confirmation within 2 minutes the password comes back by itself. The hoster console keeps working. To bring the password back: item 6.
 
@@ -188,14 +188,14 @@ The main ones are in `/opt/fw/fw.conf`. Write your own values into `/opt/fw/loca
 - **Roll back a version:** 5 → 3 (a copy from `/root/fw-rollbacks` or a version from GitHub).
 - **A notice about a new version** appears at SSH login and everyone who logs in to the server sees it. It always works, the check runs in the background once a day.
 
-  <img src="docs/img/update-notice.gif" width="820" alt="SSH login: a notice about a new firewall version">
+  <img src="img/update-notice.gif" width="820" alt="SSH login: a notice about a new firewall version">
 
 - **Disable temporarily:** `fw-menu` → 6 → 1. Simply deleting the table is not enough: the rules will come back.
 - **Remove completely:** item 6, removing the script and the settings.
 
-Versions look like `1.2.3`: the first number grows with incompatible changes, the second with new features, the third with fixes. Every version has a tag, and the changes are in [CHANGELOG.md](CHANGELOG.md).
+Versions look like `1.2.3`: the first number grows with incompatible changes, the second with new features, the third with fixes. Every version has a tag, and the changes are in [CHANGELOG.md](../../CHANGELOG.md).
 
-<img src="docs/img/versions.png" width="900" alt="The «Versions» screen">
+<img src="img/versions.png" width="900" alt="The «Versions» screen">
 
 ## Lost access or your IP changed
 

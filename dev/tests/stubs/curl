@@ -44,6 +44,7 @@ case "$url" in
 2001:db8:5::1}" | emit ;;
   *)
     # списки сканеров (GitHub и зеркала jsDelivr)
+    echo "$url" >> "$STUB_DIR/list_urls"
     if [ "${SCEN_LISTS:-ok}" = down ]; then exit 22; fi
     if [ -n "${SCEN_LIST_CONTENT:-}" ]; then
       printf '%s\n' "$SCEN_LIST_CONTENT" | emit

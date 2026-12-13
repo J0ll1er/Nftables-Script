@@ -7793,6 +7793,52 @@ menu = swap_slice(menu, "def load_latest_cache():\n", "def save_latest_cache(", 
 
 ''', "1.11.1 д9: load_latest_cache")
 
+# --- 1.11.1 д10: gist в sources.txt ---
+menu = replace_once(menu, 'input("Ссылка на файл списка в репозитории GitHub (Enter — отмена): ")',
+    'input("Ссылка на файл списка в репозитории GitHub или на Raw-файл gist (Enter — отмена): ")', "gist: приглашение")
+upd = replace_once(upd, "SOURCE_SPEC='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+/[A-Za-z0-9._~+/-]+$'\n",
+    "SOURCE_SPEC='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+/[A-Za-z0-9._~+/-]+$'\n"
+    "GIST_SPEC='^gist:[A-Za-z0-9-]+/[0-9a-f]{20,40}/[A-Za-z0-9._-]+$'\n", "gist: шаблон записи")
+upd = replace_once(upd, '    if ! [[ "$spec" =~ $SOURCE_SPEC ]] || [[ "$spec" == *..* || "$spec" == *//* || "$spec" == */ ]]; then\n',
+    '    if { ! [[ "$spec" =~ $SOURCE_SPEC ]] && ! [[ "$spec" =~ $GIST_SPEC ]]; } || [[ "$spec" == *..* || "$spec" == *//* || "$spec" == */ ]]; then\n',
+    "gist: проверка записи")
+upd = replace_once(upd, '  for url in \\\n    "https://raw.githubusercontent.com/${spec%%@*}/${spec#*@}" \\\n    "https://cdn.jsdelivr.net/gh/$spec" \\\n    "https://fastly.jsdelivr.net/gh/$spec"; do\n',
+    '  local urls=() gist_rest\n'
+    '  if [[ "$spec" == gist:* ]]; then\n'
+    '    # gist:владелец/id/файл → последняя версия файла; зеркал у gist нет\n'
+    '    gist_rest=${spec#gist:}\n'
+    '    urls=("https://gist.githubusercontent.com/${gist_rest%/*}/raw/${gist_rest##*/}")\n'
+    '  else\n'
+    '    urls=("https://raw.githubusercontent.com/${spec%%@*}/${spec#*@}" "https://cdn.jsdelivr.net/gh/$spec" "https://fastly.jsdelivr.net/gh/$spec")\n'
+    '  fi\n'
+    '  for url in "${urls[@]}"; do\n', "gist: адрес скачивания")
+upd = replace_once(upd, "      https://raw.githubusercontent.com/*) ;;\n      *) printf 'Зеркало для",
+    "      https://raw.githubusercontent.com/*|https://gist.githubusercontent.com/*) ;;\n      *) printf 'Зеркало для", "gist: не зеркало")
+
+menu = replace_once(menu, '        rf"https://(?:cdn|fastly)\\.jsdelivr\\.net/gh/{repo}@({SOURCE_NAME})/{path}",\n    )\n',
+    '        rf"https://(?:cdn|fastly)\\.jsdelivr\\.net/gh/{repo}@({SOURCE_NAME})/{path}",\n    )\n'
+    '    gist = (rf"gist:({GIST_OWNER})/({GIST_ID})/({GIST_FILE})",\n'
+    '            rf"https://gist\\.githubusercontent\\.com/({GIST_OWNER})/({GIST_ID})/raw/(?:[0-9a-f]{{40}}/)?({GIST_FILE})")\n'
+    '    for pattern in gist:\n'
+    '        match = re.fullmatch(pattern, value)\n'
+    '        if match:\n'
+    '            spec = f"gist:{match[1]}/{match[2]}/{match[3]}"\n'
+    '            if ".." not in spec:\n'
+    '                return spec\n', "gist: parse_source")
+menu = replace_once(menu, 'SOURCE_PATH = r"[A-Za-z0-9._~+-]+(?:/[A-Za-z0-9._~+-]+)*"\n',
+    'SOURCE_PATH = r"[A-Za-z0-9._~+-]+(?:/[A-Za-z0-9._~+-]+)*"\n'
+    'GIST_OWNER = r"[A-Za-z0-9-]+"\nGIST_ID = r"[0-9a-f]{20,40}"\nGIST_FILE = r"[A-Za-z0-9._-]+"\n', "gist: шаблоны")
+menu = replace_once(menu, '    raise ValueError("нужна ссылка на файл в репозитории GitHub: адрес страницы файла или кнопки Raw. "\n                     "Ветки с «/» в имени и файлы из релизов не поддерживаются")',
+    '    raise ValueError("нужна ссылка на файл в репозитории GitHub (страница файла или кнопка Raw) "\n'
+    '                     "или на файл gist: ссылка Raw вида gist.githubusercontent.com/владелец/id/raw/файл. "\n'
+    '                     "Ветки с «/» в имени и файлы из релизов не поддерживаются")', "gist: текст ошибки")
+menu = replace_once(menu, '    repo, _, rest = spec.partition("@")\n    for url in (f"https://raw.githubusercontent.com/{repo}/{rest}",\n                f"https://cdn.jsdelivr.net/gh/{spec}",\n                f"https://fastly.jsdelivr.net/gh/{spec}"):\n',
+    '    repo, _, rest = spec.partition("@")\n    urls = (f"https://raw.githubusercontent.com/{repo}/{rest}",\n            f"https://cdn.jsdelivr.net/gh/{spec}",\n            f"https://fastly.jsdelivr.net/gh/{spec}")\n'
+    '    if spec.startswith("gist:"):\n'
+    '        owner_id, _, name = spec[5:].rpartition("/")\n'
+    '        urls = (f"https://gist.githubusercontent.com/{owner_id}/raw/{name}",)\n'
+    '    for url in urls:\n', "gist: fetch_source")
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):

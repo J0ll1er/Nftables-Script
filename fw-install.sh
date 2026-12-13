@@ -471,10 +471,11 @@ PY
 SCAN_NAMES=()
 for spec in "${SCAN_FILES[@]}"; do SCAN_NAMES+=("${spec##*/}"); done
 SOURCE_SPEC='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+/[A-Za-z0-9._~+/-]+$'
+GIST_SPEC='^gist:[A-Za-z0-9-]+/[0-9a-f]{20,40}/[A-Za-z0-9._-]+$'
 custom_total=0
 if [ -f "$DIR/sources.txt" ]; then
   while IFS= read -r spec; do
-    if ! [[ "$spec" =~ $SOURCE_SPEC ]] || [[ "$spec" == *..* || "$spec" == *//* || "$spec" == */ ]]; then
+    if { ! [[ "$spec" =~ $SOURCE_SPEC ]] && ! [[ "$spec" =~ $GIST_SPEC ]]; } || [[ "$spec" == *..* || "$spec" == *//* || "$spec" == */ ]]; then
       fail_keep "некорректная запись в sources.txt: $spec"
     fi
     digest=$(printf '%s' "$spec" | sha256sum) || fail_keep "не посчитался отпечаток записи $spec"
@@ -931,10 +932,15 @@ PY
 fetch_scanner_file() {
   local spec=$1 destination=$2 url reason
   export FW_WIDE_LABEL="${spec##*/}"
-  for url in \
-    "https://raw.githubusercontent.com/${spec%%@*}/${spec#*@}" \
-    "https://cdn.jsdelivr.net/gh/$spec" \
-    "https://fastly.jsdelivr.net/gh/$spec"; do
+  local urls=() gist_rest
+  if [[ "$spec" == gist:* ]]; then
+    # gist:владелец/id/файл → последняя версия файла; зеркал у gist нет
+    gist_rest=${spec#gist:}
+    urls=("https://gist.githubusercontent.com/${gist_rest%/*}/raw/${gist_rest##*/}")
+  else
+    urls=("https://raw.githubusercontent.com/${spec%%@*}/${spec#*@}" "https://cdn.jsdelivr.net/gh/$spec" "https://fastly.jsdelivr.net/gh/$spec")
+  fi
+  for url in "${urls[@]}"; do
     dl "$MAX_LIST_BYTES" "$TMP/one" -L --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time 10 "$url" || continue
     if ! reason=$(normalize_scanners "$TMP/one" "$destination" "$MIN_PREFIX4" "$MIN_PREFIX6" 2>&1); then
       note "WARN: ${spec##*/} с ${url#https://} отклонён: $reason"
@@ -942,7 +948,7 @@ fetch_scanner_file() {
     fi
     [ -s "$destination" ] || continue
     case "$url" in
-      https://raw.githubusercontent.com/*) ;;
+      https://raw.githubusercontent.com/*|https://gist.githubusercontent.com/*) ;;
       *) printf 'Зеркало для %s: %s\n' "${spec##*/}" "${url#https://}" ;;
     esac
     return 0
@@ -1603,6 +1609,9 @@ SOURCES = DIRECTORY / "sources.txt"
 ERROR_LOG = DIRECTORY / "errors.log"
 SOURCE_NAME = r"[A-Za-z0-9._-]+"
 SOURCE_PATH = r"[A-Za-z0-9._~+-]+(?:/[A-Za-z0-9._~+-]+)*"
+GIST_OWNER = r"[A-Za-z0-9-]+"
+GIST_ID = r"[0-9a-f]{20,40}"
+GIST_FILE = r"[A-Za-z0-9._-]+"
 PRESETS = {
     "skipa": "RU-сканеры (Skipa)",
     "antiscanner": "Дополнительные сканеры (AntiScanner)",
@@ -1971,21 +1980,34 @@ def parse_source(value):
         rf"https://(?:www\.)?github\.com/{repo}/(?:blob|raw)/{branch}/{path}",
         rf"https://(?:cdn|fastly)\.jsdelivr\.net/gh/{repo}@({SOURCE_NAME})/{path}",
     )
+    gist = (rf"gist:({GIST_OWNER})/({GIST_ID})/({GIST_FILE})",
+            rf"https://gist\.githubusercontent\.com/({GIST_OWNER})/({GIST_ID})/raw/(?:[0-9a-f]{{40}}/)?({GIST_FILE})")
+    for pattern in gist:
+        match = re.fullmatch(pattern, value)
+        if match:
+            spec = f"gist:{match[1]}/{match[2]}/{match[3]}"
+            if ".." not in spec:
+                return spec
     for pattern in patterns:
         match = re.fullmatch(pattern, value)
         if match:
             spec = f"{match[1]}@{match[2]}/{match[3]}"
             if ".." not in spec:
                 return spec
-    raise ValueError("нужна ссылка на файл в репозитории GitHub: адрес страницы файла или кнопки Raw. "
+    raise ValueError("нужна ссылка на файл в репозитории GitHub (страница файла или кнопка Raw) "
+                     "или на файл gist: ссылка Raw вида gist.githubusercontent.com/владелец/id/raw/файл. "
                      "Ветки с «/» в имени и файлы из релизов не поддерживаются")
 
 
 def fetch_source(spec):
     repo, _, rest = spec.partition("@")
-    for url in (f"https://raw.githubusercontent.com/{repo}/{rest}",
-                f"https://cdn.jsdelivr.net/gh/{spec}",
-                f"https://fastly.jsdelivr.net/gh/{spec}"):
+    urls = (f"https://raw.githubusercontent.com/{repo}/{rest}",
+            f"https://cdn.jsdelivr.net/gh/{spec}",
+            f"https://fastly.jsdelivr.net/gh/{spec}")
+    if spec.startswith("gist:"):
+        owner_id, _, name = spec[5:].rpartition("/")
+        urls = (f"https://gist.githubusercontent.com/{owner_id}/raw/{name}",)
+    for url in urls:
         result = subprocess.run(
             ["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
              "--connect-timeout", "4", "--max-time", "15", "--max-filesize", "20000000", url],
@@ -2031,7 +2053,7 @@ def add_source():
         print("Свои списки:")
         for value in current:
             print(f"  {value}")
-    value = input("Ссылка на файл списка в репозитории GitHub (Enter — отмена): ").strip()
+    value = input("Ссылка на файл списка в репозитории GitHub или на Raw-файл gist (Enter — отмена): ").strip()
     if not value:
         return
     spec = parse_source(value)
@@ -8575,8 +8597,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '1b4284ded03c5a2f84b824787bfbc7d4eddf6d1867e368362e591548c0712152' "$stage/update-fw.sh" \
-    '8fc8a95c5c1687b909a41c8d23cfc8e43cf00403eb0cb7a378583482007db437' "$stage/fw-menu" \
+    'c8ac5a59008a7daa26b3c6804ed500c86e26b4b82bad1a3df19e39c2278e7c18' "$stage/update-fw.sh" \
+    'a7df565f5ec511b51f938cddc52db9281fb7fe4197b6b52c623a9ff4db155701' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

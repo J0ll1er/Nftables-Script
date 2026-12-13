@@ -366,7 +366,7 @@ V6='^[0-9a-fA-F]*:[0-9a-fA-F:]*(/([1-9][0-9]?|1[01][0-9]|12[0-8]))?$'
 debom() { LC_ALL=C sed 's/\xEF\xBB\xBF//g' "$@"; }   # метка порядка байтов UTF-8 из Блокнота Windows
 # unmap_hex: ::ffff:cb00:710a (и с префиксом от /96) превращается в 203.0.113.10; остальное проходит как есть.
 unmap_hex() {
-  awk '
+  LC_ALL=C awk '
     function hx(s,  i, v) { v = 0; s = tolower(s); for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return v }
     function zeros(s) { return s ~ /^0+$/ && length(s) <= 4 }
     function dotted(s,  a) {
@@ -374,22 +374,33 @@ unmap_hex() {
       split(s, a, ".")
       return length(a[1]) <= 3 && length(a[2]) <= 3 && length(a[3]) <= 3 && length(a[4]) <= 3 && a[1] + 0 <= 255 && a[2] + 0 <= 255 && a[3] + 0 <= 255 && a[4] + 0 <= 255
     }
+    # expand: раскрывает «::» в восемь групп g[1..8]; 1 — получилось, 0 — запись не похожа на IPv6
+    function expand(s, g,  k, left, right, nl, nr, l, r, i) {
+      delete g
+      if (s ~ /:::/) return 0
+      k = index(s, "::")
+      if (k) {
+        left = substr(s, 1, k - 1); right = substr(s, k + 2)
+        if (index(right, "::")) return 0
+        nl = (left == "") ? 0 : split(left, l, ":"); nr = (right == "") ? 0 : split(right, r, ":")
+        if (nl + nr > 7) return 0
+        for (i = 1; i <= nl; i++) g[i] = l[i]
+        for (i = 1; i <= 8 - nl - nr; i++) g[nl + i] = "0"
+        for (i = 1; i <= nr; i++) g[8 - nr + i] = r[i]
+      } else if (split(s, g, ":") != 8) return 0
+      for (i = 1; i <= 8; i++) if (g[i] !~ /^[0-9a-fA-F]+$/ || length(g[i]) > 4) return 0
+      return 1
+    }
     {
       base = $0; pref = ""; slash = index($0, "/")
       if (slash) { base = substr($0, 1, slash - 1); pref = substr($0, slash + 1) }
-      n = split(base, p, ":"); out = ""
+      out = ""
       if (pref == "" || (pref ~ /^[0-9]+$/ && pref + 0 >= 96 && pref + 0 <= 128)) {
-        # ::ffff:cb00:710a, 0:0:0:0:0:ffff:cb00:710a, ::ffff:203.0.113.10, 0:0:0:0:0:ffff:203.0.113.10
-        first = 0; parts = 0
-        if (n == 5 && p[1] == "" && p[2] == "" && tolower(p[3]) == "ffff") { first = 4; parts = 2 }
-        else if (n == 8 && zeros(p[1]) && zeros(p[2]) && zeros(p[3]) && zeros(p[4]) && zeros(p[5]) && tolower(p[6]) == "ffff") { first = 7; parts = 2 }
-        else if (n == 4 && p[1] == "" && p[2] == "" && tolower(p[3]) == "ffff") { first = 4; parts = 1 }
-        else if (n == 7 && zeros(p[1]) && zeros(p[2]) && zeros(p[3]) && zeros(p[4]) && zeros(p[5]) && tolower(p[6]) == "ffff") { first = 7; parts = 1 }
-        if (parts == 2 && p[first] ~ /^[0-9a-fA-F]+$/ && p[first + 1] ~ /^[0-9a-fA-F]+$/ && length(p[first]) <= 4 && length(p[first + 1]) <= 4) {
-          hi = hx(p[first]); lo = hx(p[first + 1])
-          out = sprintf("%d.%d.%d.%d", int(hi / 256), hi % 256, int(lo / 256), lo % 256)
-        } else if (parts == 1 && dotted(p[first])) {
-          out = p[first]
+        b = base; dtail = ""
+        if (match(b, /:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) && dotted(substr(b, RSTART + 1))) { dtail = substr(b, RSTART + 1); b = substr(b, 1, RSTART - 1) ":0:0" }
+        if (b ~ /^[0-9a-fA-F:]+$/ && expand(b, g) && zeros(g[1]) && zeros(g[2]) && zeros(g[3]) && zeros(g[4]) && zeros(g[5]) && tolower(g[6]) == "ffff") {
+          if (dtail != "") out = dtail
+          else { hi = hx(g[7]); lo = hx(g[8]); out = sprintf("%d.%d.%d.%d", int(hi / 256), hi % 256, int(lo / 256), lo % 256) }
         }
       }
       if (out == "") print $0
@@ -399,7 +410,7 @@ unmap_hex() {
       }
     }'
 }
-clean() { debom "$@" 2>/dev/null | sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\.[0-9]+){3})$/\1/' | grep -v '^$' | unmap_hex; }
+clean() { debom "$@" 2>/dev/null | LC_ALL=C sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\.[0-9]+){3})$/\1/' | LC_ALL=C grep -v '^$' | unmap_hex; }
 split() { clean "$1" | grep -E "$V4" | sort -u > "$2"; clean "$1" | grep -E "$V6" | sort -u > "$3"; }
 
 # Свои списки с GitHub: /opt/fw/sources.txt, на строку одна запись
@@ -460,7 +471,7 @@ label = os.environ.get("FW_WIDE_LABEL", "")
 skipped = []
 if okfile:
     try:
-        for raw_ok in Path(okfile).read_text(encoding="utf-8", errors="replace").splitlines():
+        for raw_ok in Path(okfile).read_text(encoding="utf-8-sig", errors="replace").splitlines():
             text_ok = raw_ok.partition("#")[0].strip()
             if text_ok:
                 try:
@@ -595,7 +606,7 @@ label = os.environ.get("FW_WIDE_LABEL", "")
 skipped = []
 if okfile:
     try:
-        for raw_ok in Path(okfile).read_text(encoding="utf-8", errors="replace").splitlines():
+        for raw_ok in Path(okfile).read_text(encoding="utf-8-sig", errors="replace").splitlines():
             text_ok = raw_ok.partition("#")[0].strip()
             if text_ok:
                 try:
@@ -991,7 +1002,7 @@ for index in "${!SCAN_FILES[@]}"; do
     note "WARN: источник $label недоступен или пуст и кэша нет — в этот раз без него"
     continue
   fi
-  cat "$source_list" >> "$TMP/scan_raw" || fail_keep "не прочитался список $name"
+  debom "$source_list" >> "$TMP/scan_raw" || fail_keep "не прочитался список $name"
   printf '\n' >> "$TMP/scan_raw"
 done
 asn_total=0; asn_cached=0; asn_missing=0
@@ -1031,7 +1042,7 @@ for asn in $(clean "$DIR/asn.txt"); do
     note "WARN: нет данных по $asn и кэша нет — в этот раз без него"
     continue
   fi
-  cat "$asn_source" >> "$TMP/scan_raw" || fail_keep "не прочитался список $asn"
+  debom "$asn_source" >> "$TMP/scan_raw" || fail_keep "не прочитался список $asn"
   printf '\n' >> "$TMP/scan_raw"
 done
 if [ "$asn_total" -gt 0 ]; then
@@ -1160,7 +1171,7 @@ PY_DDNS
 ddns_resolve
 # Исключить из внешних блокировок сети, которые затрагивают доверенные или LAN.
 printf '%s\n' "$LAN_ALLOW" | tr ' ,' '\n\n' > "$TMP/lan_raw"
-{ unmap_hex < "$TMP/lan_raw"; cat "$TMP/ddns_ips"; debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null | sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' | unmap_hex; } > "$TMP/protected_raw"
+{ unmap_hex < "$TMP/lan_raw"; cat "$TMP/ddns_ips"; debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null | LC_ALL=C sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' | unmap_hex; } > "$TMP/protected_raw"
 if ! removed=$(python3 -I - "$TMP/scan_normalized" "$TMP/protected_raw" 2>"$TMP/overlap.err" <<'PY'
 import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 import ipaddress
@@ -1208,6 +1219,22 @@ split "$TMP/tr_raw" "$TMP/tr4" "$TMP/tr6"
 # 4. API-доступ
 echo "$API_ALLOW" | tr ' ,' '\n\n' > "$TMP/api_raw"
 split "$TMP/api_raw" "$TMP/ap4" "$TMP/ap6"
+if wide_api=$(python3 -I - "$TMP/ap4" "$TMP/ap6" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
+import ipaddress
+import sys
+for path, limit in ((sys.argv[1], 4), (sys.argv[2], 7)):
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                network = ipaddress.ip_network(line.strip(), strict=False)
+            except ValueError:
+                continue
+            if network.prefixlen < limit:
+                print(line.strip()[:60])
+                sys.exit(1)
+PY
+); then :; else fail_keep "API_ALLOW: сеть «$wide_api» слишком широкая — порты API открылись бы почти всем адресам; укажите точный адрес панели"; fi
 if [ -n "$API_PORTS" ] && [ ! -s "$TMP/ap4" ] && [ ! -s "$TMP/ap6" ]; then
   fail_keep "API_PORTS задан, а API_ALLOW пустой — так закрылся бы доступ панели"
 fi
@@ -1229,13 +1256,14 @@ port_num() {
   return 0
 }
 port_listed() {
-  local port token low high
+  local port token low high whole_port
   local -a tokens
   port=$(port_num "$1")
   [[ "$port" =~ ^[0-9]+$ ]] || return 1
   IFS=' ,' read -r -a tokens <<< "$2"
   for token in ${tokens[@]+"${tokens[@]}"}; do
-    if [[ "$token" =~ ^([^-]+)-([^-]+)$ ]]; then
+    whole_port=$(port_num "$token")
+    if [[ ! "$whole_port" =~ ^[0-9]+$ && "$token" =~ ^([^-]+)-([^-]+)$ ]]; then
       low=$(port_num "${BASH_REMATCH[1]}"); high=$(port_num "${BASH_REMATCH[2]}")
       if [[ "$low" =~ ^[0-9]+$ && "$high" =~ ^[0-9]+$ ]] && [ "$port" -ge "$low" ] && [ "$port" -le "$high" ]; then return 0; fi
     else
@@ -1247,7 +1275,7 @@ port_listed() {
 }
 # norm_ports ИМЯ: приводит список портов в переменной к виду «22 443 8000-8100» (десятичные числа, диапазоны), иначе останавливает обновление.
 norm_ports() {
-  local name=$1 raw=${!1} token low high out="" part bad=""
+  local name=$1 raw=${!1} token low high out="" part bad="" whole_port
   local -a tokens
   [ -n "$raw" ] || return 0
   case "$raw" in
@@ -1255,7 +1283,8 @@ norm_ports() {
   esac
   IFS=' ,' read -r -a tokens <<< "$raw"
   for token in ${tokens[@]+"${tokens[@]}"}; do
-    if [[ "$token" =~ ^([^-]+)-([^-]+)$ ]]; then low=${BASH_REMATCH[1]}; high=${BASH_REMATCH[2]}; else low=$token; high=""; fi
+    whole_port=$(port_num "$token")
+    if [[ ! "$whole_port" =~ ^[0-9]+$ && "$token" =~ ^([^-]+)-([^-]+)$ ]]; then low=${BASH_REMATCH[1]}; high=${BASH_REMATCH[2]}; else low=$token; high=""; fi
     for part in "$low" $high; do
       if [[ "$part" =~ ^0[0-9]+$ ]]; then bad="запись «$part» с нулём в начале nft прочитает как восьмеричное число"; fi
     done
@@ -1263,7 +1292,8 @@ norm_ports() {
     low=$(port_num "$low"); [[ "$low" =~ ^[0-9]+$ ]] || fail_keep "$name: не понял запись «${token:0:40}»; пишите порты десятичными числами"
     if [ -n "$high" ]; then
       high=$(port_num "$high"); [[ "$high" =~ ^[0-9]+$ ]] || fail_keep "$name: не понял запись «${token:0:40}»; пишите порты десятичными числами"
-      [ "$low" -ge 1 ] && [ "$high" -le 65535 ] && [ "$low" -le "$high" ] || fail_keep "$name: диапазон «${token:0:40}» вне 1–65535"
+      [ "$low" -le "$high" ] || fail_keep "$name: диапазон «${token:0:40}» задан наоборот: начало больше конца"
+      [ "$low" -ge 1 ] && [ "$high" -le 65535 ] || fail_keep "$name: диапазон «${token:0:40}» вне 1–65535"
       out="$out $low-$high"
     else
       [ "$low" -ge 1 ] && [ "$low" -le 65535 ] || fail_keep "$name: порт «${token:0:40}» вне 1–65535"
@@ -1580,6 +1610,8 @@ def parse_network(value):
     if "%" in value:
         raise ValueError("укажи адрес без зоны интерфейса")
     network = ipaddress.ip_network(value)
+    if network.version == 6 and network.prefixlen >= 96 and network.network_address.ipv4_mapped is not None:
+        network = ipaddress.ip_network((network.network_address.ipv4_mapped, network.prefixlen - 96))  # ::ffff:a.b.c.d/N — это IPv4-сеть
     if network.prefixlen == 0:
         raise ValueError("сеть /0 открыла бы доступ всем адресам")
     if network.prefixlen < (4 if network.version == 4 else 7):
@@ -2374,6 +2406,34 @@ def quiet(*command):
         return False
 
 
+def port_token_number(token):
+    try:
+        if token.lower().startswith("0x"):
+            number = int(token, 16)
+        elif token.isdigit():
+            number = int(token, 8) if len(token) > 1 and token[0] == "0" else int(token)
+        else:
+            import socket
+            number = socket.getservbyname(token, "tcp")
+    except (ValueError, OSError, OverflowError):
+        return None
+    return number if 1 <= number <= 65535 else None
+
+
+def port_set(text):
+    result = set()
+    for token in text.replace(",", " ").split():
+        number = port_token_number(token)
+        if number is not None:
+            result.add(number)
+            continue
+        low, separator, high = token.partition("-")
+        first, last = port_token_number(low), port_token_number(high)
+        if separator and first is not None and last is not None and first <= last:
+            result.update(range(first, last + 1))
+    return result
+
+
 def configured_ports():
     script = (
         'source "$1/fw.conf"; [ -f "$1/local.conf" ] && source "$1/local.conf"; '
@@ -2381,7 +2441,7 @@ def configured_ports():
     )
     lines = probe_output("bash", "-c", script, "fw-menu", str(DIRECTORY)).splitlines()
     lines += ["", "", "input"]
-    geo_ports, api_ports = ({int(value) for value in line.split() if value.isdigit()} for line in lines[:2])
+    geo_ports, api_ports = (port_set(line) for line in lines[:2])
     return geo_ports, api_ports, lines[2].strip() or "input"
 
 
@@ -3982,7 +4042,7 @@ WIDE_OK = DIRECTORY / "wide-ok.txt"
 def read_wide_networks(path, with_source=False):
     result = []
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
         return result
     for line in lines:
@@ -4413,6 +4473,8 @@ def pubkey_auth_enabled():
 
 
 def public_key_blob(line):
+    if line.lstrip().startswith("#"):
+        return ""
     fields = line.split()
     for index, field in enumerate(fields[:-1]):
         if field.startswith(("ssh-", "ecdsa-", "sk-")):
@@ -5255,7 +5317,8 @@ def load_latest_cache():
         if not VERSION_RE.fullmatch(version):
             version = ""  # не версия (в том числе число в тысячи цифр): как будто кэша нет
         checked = float(data.get("checked", 0))
-        if not 0 <= checked < 1e12:  # nan, inf, отрицательные и нелепо большие значения: как будто проверки не было
+        import time
+        if not 0 <= checked < 1e12 or checked > time.time() + 86400:  # nan, inf, отрицательные, нелепо большие и из будущего: как будто проверки не было
             checked = 0.0
         return version, checked
     except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError):
@@ -6666,11 +6729,22 @@ def main():
 
 
 if __name__ == "__main__":
+    status = 0
     try:
         main()
-        sys.stdout.flush()
+    except SystemExit as error:
+        status = error.code
     except BrokenPipeError:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        pass
+    try:
+        if sys.stdout is not None:
+            sys.stdout.flush()
+    except (BrokenPipeError, ValueError):
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError, AttributeError):
+            pass
+    sys.exit(status)
 FW_MENU_FILE
 
 # Стартовый кэш списков сканеров: первый запуск не зависит от доступности их источников.
@@ -8449,8 +8523,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    'b46df48509f1040566b0d8028966989bb2294492ae9678a2f5ed72fd3c2f1dbc' "$stage/update-fw.sh" \
-    'e960d522be5f093038283cfbf2c561a47d83ae4d0b1c854b5b6fe5e78d473163' "$stage/fw-menu" \
+    '60b79624513490ef81d4a4422625e9cd50f2777712aa29354610335f830c5baa' "$stage/update-fw.sh" \
+    'd3ca7bb3705198b9ea4dea7b746bf5dd07e483fee8586812274a88d4b97fc34e' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1
@@ -8679,9 +8753,16 @@ if [ -n "$NODE_PORTS" ]; then
 import ipaddress
 import sys
 try:
-    networks = [ipaddress.ip_network(value) for value in sys.argv[1:]]
+    networks = []
+    for value in sys.argv[1:]:
+        network = ipaddress.ip_network(value)
+        if network.version == 6 and network.prefixlen >= 96 and network.network_address.ipv4_mapped is not None:
+            network = ipaddress.ip_network((network.network_address.ipv4_mapped, network.prefixlen - 96))
+        networks.append(network)
     if any(network.prefixlen == 0 for network in networks):
         raise ValueError("сеть /0")
+    if any(network.prefixlen < (4 if network.version == 4 else 7) for network in networks):
+        raise ValueError("слишком широкая сеть")
 except ValueError as error:
     sys.exit(f"Адрес панели не распознан: {error}")
 print(" ".join(str(getattr(n.network_address, "ipv4_mapped", None) or n.network_address) if n.prefixlen == n.max_prefixlen else str(n) for n in networks))

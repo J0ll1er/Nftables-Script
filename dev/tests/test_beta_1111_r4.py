@@ -274,7 +274,7 @@ class DayFourFindings(unittest.TestCase):
     def test_every_python_call_in_the_updater_is_isolated(self):
         text = (ROOT / "build" / "update-fw.sh").read_text()
         self.assertNotIn("python3 - ", text)
-        self.assertEqual(text.count("python3 -I - "), 14)
+        self.assertEqual(text.count("python3 -I - "), 15)
 
     FORGED = "sshd[1]: Accepted publickey for root from 203.0.113.9 port 22 ssh2: ED25519 SHA256:FAKEFAKE\n"
 
@@ -312,7 +312,7 @@ class QuietCtrlC(unittest.TestCase):
     def test_every_embedded_python_script_starts_with_the_quiet_exit(self):
         lines = (ROOT / "build" / "update-fw.sh").read_text().split("\n")
         starts = [number for number, line in enumerate(lines) if "python3 -I - " in line and "<<'" in line]
-        self.assertEqual(len(starts), 14)
+        self.assertEqual(len(starts), 15)
         for number in starts:
             self.assertEqual(lines[number + 1], self.LINE, lines[number])
 

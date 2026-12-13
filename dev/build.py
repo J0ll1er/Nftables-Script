@@ -7415,6 +7415,207 @@ menu = replace_once(menu, '''if __name__ == "__main__":
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 ''', "1.11.1 д7: закрытый канал вывода без трейсбека")
 
+# ---- 1.11.1: по отчёту агента, день 8 (регрессии дня 7 и остальные находки; каждая правка проверена тестом test_beta_1111_r8)
+def swap_slice(source, start, end, new, label):
+    if source.count(start) != 1 or source.count(end) != 1:
+        sys.exit(f"{label}: границы вырезки найдены не по одному разу")
+    first, last = source.index(start), source.index(end)
+    if first > last:
+        sys.exit(f"{label}: границы вырезки перепутаны")
+    return source[:first] + new + source[last:]
+
+
+# С1: любые сжатия «::» у ::ffff:… (0::ffff:…, ::0:ffff:…, 0:0:0:0::ffff:a.b.c.d); С4: байты не из UTF-8 не должны съедать строку.
+upd = swap_slice(upd, "unmap_hex() {\n", "clean() {", r'''unmap_hex() {
+  LC_ALL=C awk '
+    function hx(s,  i, v) { v = 0; s = tolower(s); for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return v }
+    function zeros(s) { return s ~ /^0+$/ && length(s) <= 4 }
+    function dotted(s,  a) {
+      if (s !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) return 0
+      split(s, a, ".")
+      return length(a[1]) <= 3 && length(a[2]) <= 3 && length(a[3]) <= 3 && length(a[4]) <= 3 && a[1] + 0 <= 255 && a[2] + 0 <= 255 && a[3] + 0 <= 255 && a[4] + 0 <= 255
+    }
+    # expand: раскрывает «::» в восемь групп g[1..8]; 1 — получилось, 0 — запись не похожа на IPv6
+    function expand(s, g,  k, left, right, nl, nr, l, r, i) {
+      delete g
+      if (s ~ /:::/) return 0
+      k = index(s, "::")
+      if (k) {
+        left = substr(s, 1, k - 1); right = substr(s, k + 2)
+        if (index(right, "::")) return 0
+        nl = (left == "") ? 0 : split(left, l, ":"); nr = (right == "") ? 0 : split(right, r, ":")
+        if (nl + nr > 7) return 0
+        for (i = 1; i <= nl; i++) g[i] = l[i]
+        for (i = 1; i <= 8 - nl - nr; i++) g[nl + i] = "0"
+        for (i = 1; i <= nr; i++) g[8 - nr + i] = r[i]
+      } else if (split(s, g, ":") != 8) return 0
+      for (i = 1; i <= 8; i++) if (g[i] !~ /^[0-9a-fA-F]+$/ || length(g[i]) > 4) return 0
+      return 1
+    }
+    {
+      base = $0; pref = ""; slash = index($0, "/")
+      if (slash) { base = substr($0, 1, slash - 1); pref = substr($0, slash + 1) }
+      out = ""
+      if (pref == "" || (pref ~ /^[0-9]+$/ && pref + 0 >= 96 && pref + 0 <= 128)) {
+        b = base; dtail = ""
+        if (match(b, /:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) && dotted(substr(b, RSTART + 1))) { dtail = substr(b, RSTART + 1); b = substr(b, 1, RSTART - 1) ":0:0" }
+        if (b ~ /^[0-9a-fA-F:]+$/ && expand(b, g) && zeros(g[1]) && zeros(g[2]) && zeros(g[3]) && zeros(g[4]) && zeros(g[5]) && tolower(g[6]) == "ffff") {
+          if (dtail != "") out = dtail
+          else { hi = hx(g[7]); lo = hx(g[8]); out = sprintf("%d.%d.%d.%d", int(hi / 256), hi % 256, int(lo / 256), lo % 256) }
+        }
+      }
+      if (out == "") print $0
+      else {
+        if (pref != "" && pref + 0 < 128) out = out "/" (pref - 96)
+        print out
+      }
+    }'
+}
+''', "1.11.1 д8: unmap_hex раскрывает «::»")
+upd = replace_once(upd, '''clean() { debom "$@" 2>/dev/null | sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\\.[0-9]+){3})$/\\1/' | grep -v '^$' | unmap_hex; }''',
+                   '''clean() { debom "$@" 2>/dev/null | LC_ALL=C sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\\.[0-9]+){3})$/\\1/' | LC_ALL=C grep -v '^$' | unmap_hex; }''',
+                   "1.11.1 д8: clean без зависимости от локали")
+upd = replace_once(upd, '''debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null | sed -E 's/#.*//;''',
+                   '''debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null | LC_ALL=C sed -E 's/#.*//;''',
+                   "1.11.1 д8: protected_raw без зависимости от локали")
+
+# С3: метка BOM в кэше оказывалась посреди склеенного файла.
+upd = replace_once(upd, 'cat "$source_list" >> "$TMP/scan_raw"', 'debom "$source_list" >> "$TMP/scan_raw"', "1.11.1 д8: BOM в кэше списка")
+upd = replace_once(upd, 'cat "$asn_source" >> "$TMP/scan_raw"', 'debom "$asn_source" >> "$TMP/scan_raw"', "1.11.1 д8: BOM в кэше ASN")
+
+# С5: порт-имя с дефисом (http-alt, netbios-ns) — это имя, а не диапазон; перевёрнутый диапазон назван своим именем.
+upd = replace_once(upd, "  local port token low high\n", "  local port token low high whole_port\n", "1.11.1 д8: port_listed local")
+upd = replace_once(upd, '''    if [[ "$token" =~ ^([^-]+)-([^-]+)$ ]]; then
+      low=$(port_num "${BASH_REMATCH[1]}"); high=$(port_num "${BASH_REMATCH[2]}")''',
+                   '''    whole_port=$(port_num "$token")
+    if [[ ! "$whole_port" =~ ^[0-9]+$ && "$token" =~ ^([^-]+)-([^-]+)$ ]]; then
+      low=$(port_num "${BASH_REMATCH[1]}"); high=$(port_num "${BASH_REMATCH[2]}")''', "1.11.1 д8: port_listed: имя с дефисом")
+upd = replace_once(upd, '''local name=$1 raw=${!1} token low high out="" part bad=""''', '''local name=$1 raw=${!1} token low high out="" part bad="" whole_port''', "1.11.1 д8: norm_ports local")
+upd = replace_once(upd, '''    if [[ "$token" =~ ^([^-]+)-([^-]+)$ ]]; then low=${BASH_REMATCH[1]}; high=${BASH_REMATCH[2]}; else low=$token; high=""; fi''',
+                   '''    whole_port=$(port_num "$token")
+    if [[ ! "$whole_port" =~ ^[0-9]+$ && "$token" =~ ^([^-]+)-([^-]+)$ ]]; then low=${BASH_REMATCH[1]}; high=${BASH_REMATCH[2]}; else low=$token; high=""; fi''',
+                   "1.11.1 д8: norm_ports: имя с дефисом")
+upd = replace_once(upd, '''      [ "$low" -ge 1 ] && [ "$high" -le 65535 ] && [ "$low" -le "$high" ] || fail_keep "$name: диапазон «${token:0:40}» вне 1–65535"''',
+                   '''      [ "$low" -le "$high" ] || fail_keep "$name: диапазон «${token:0:40}» задан наоборот: начало больше конца"
+      [ "$low" -ge 1 ] && [ "$high" -le 65535 ] || fail_keep "$name: диапазон «${token:0:40}» вне 1–65535"''', "1.11.1 д8: перевёрнутый диапазон")
+
+# С2: слишком широкая сеть в API_ALLOW (в том числе ::ffff:0:0/97 → 0.0.0.0/1) не принимается.
+upd = replace_once(upd, '''split "$TMP/api_raw" "$TMP/ap4" "$TMP/ap6"
+''', '''split "$TMP/api_raw" "$TMP/ap4" "$TMP/ap6"
+if wide_api=$(python3 -I - "$TMP/ap4" "$TMP/ap6" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
+import ipaddress
+import sys
+for path, limit in ((sys.argv[1], 4), (sys.argv[2], 7)):
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                network = ipaddress.ip_network(line.strip(), strict=False)
+            except ValueError:
+                continue
+            if network.prefixlen < limit:
+                print(line.strip()[:60])
+                sys.exit(1)
+PY
+); then :; else fail_keep "API_ALLOW: сеть «$wide_api» слишком широкая — порты API открылись бы почти всем адресам; укажите точный адрес панели"; fi
+''', "1.11.1 д8: ширина сетей в API_ALLOW")
+
+# Н5: метка BOM в начале wide-ok.txt.
+wide_read = 'for raw_ok in Path(okfile).read_text(encoding="utf-8", errors="replace")'
+if upd.count(wide_read) != 2:
+    sys.exit("1.11.1 д8: чтение wide-ok найдено не дважды")
+upd = upd.replace(wide_read, 'for raw_ok in Path(okfile).read_text(encoding="utf-8-sig", errors="replace")')
+menu = replace_once(menu, '''def read_wide_networks(path, with_source=False):
+    result = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()''', '''def read_wide_networks(path, with_source=False):
+    result = []
+    try:
+        lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()''', "1.11.1 д8: BOM в wide-ok (меню)")
+
+# С2 (меню): ::ffff:a.b.c.d/N проверяется как IPv4-сеть.
+menu = replace_once(menu, '''    network = ipaddress.ip_network(value)
+    if network.prefixlen == 0:
+        raise ValueError("сеть /0 открыла бы доступ всем адресам")''', '''    network = ipaddress.ip_network(value)
+    if network.version == 6 and network.prefixlen >= 96 and network.network_address.ipv4_mapped is not None:
+        network = ipaddress.ip_network((network.network_address.ipv4_mapped, network.prefixlen - 96))  # ::ffff:a.b.c.d/N — это IPv4-сеть
+    if network.prefixlen == 0:
+        raise ValueError("сеть /0 открыла бы доступ всем адресам")''', "1.11.1 д8: ::ffff: в parse_network")
+
+# Н4: строка-комментарий в authorized_keys не ключ.
+menu = replace_once(menu, '''def public_key_blob(line):
+    fields = line.split()''', '''def public_key_blob(line):
+    if line.lstrip().startswith("#"):
+        return ""
+    fields = line.split()''', "1.11.1 д8: комментарий не ключ")
+
+# Н3: «checked» в будущем замораживал проверку версии.
+menu = replace_once(menu, '''        if not 0 <= checked < 1e12:  # nan, inf, отрицательные и нелепо большие значения: как будто проверки не было
+            checked = 0.0''', '''        import time
+        if not 0 <= checked < 1e12 or checked > time.time() + 86400:  # nan, inf, отрицательные, нелепо большие и из будущего: как будто проверки не было
+            checked = 0.0''', "1.11.1 д8: checked из будущего")
+
+# Н6: порты в fw.conf с запятыми, диапазонами, hex и именами понимаются так же, как в обновлении правил.
+menu = replace_once(menu, '''def configured_ports():
+''', '''def port_token_number(token):
+    try:
+        if token.lower().startswith("0x"):
+            number = int(token, 16)
+        elif token.isdigit():
+            number = int(token, 8) if len(token) > 1 and token[0] == "0" else int(token)
+        else:
+            import socket
+            number = socket.getservbyname(token, "tcp")
+    except (ValueError, OSError, OverflowError):
+        return None
+    return number if 1 <= number <= 65535 else None
+
+
+def port_set(text):
+    result = set()
+    for token in text.replace(",", " ").split():
+        number = port_token_number(token)
+        if number is not None:
+            result.add(number)
+            continue
+        low, separator, high = token.partition("-")
+        first, last = port_token_number(low), port_token_number(high)
+        if separator and first is not None and last is not None and first <= last:
+            result.update(range(first, last + 1))
+    return result
+
+
+def configured_ports():
+''', "1.11.1 д8: разбор портов в меню")
+menu = replace_once(menu, '''    geo_ports, api_ports = ({int(value) for value in line.split() if value.isdigit()} for line in lines[:2])''',
+                    '''    geo_ports, api_ports = (port_set(line) for line in lines[:2])''', "1.11.1 д8: configured_ports")
+
+# Н1 и Н2: закрытый канал и закрытый stdout: без трейсбека, код выхода сохраняется.
+menu = replace_once(menu, '''if __name__ == "__main__":
+    try:
+        main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+''', '''if __name__ == "__main__":
+    status = 0
+    try:
+        main()
+    except SystemExit as error:
+        status = error.code
+    except BrokenPipeError:
+        pass
+    try:
+        if sys.stdout is not None:
+            sys.stdout.flush()
+    except (BrokenPipeError, ValueError):
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError, AttributeError):
+            pass
+    sys.exit(status)
+''', "1.11.1 д8: закрытый канал и закрытый stdout")
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):
@@ -7818,6 +8019,21 @@ new_text = replace_once(new_text, '''  ls -1dt /root/fw-rollbacks/upgrade.* 2>/d
 new_text = replace_once(new_text, """'.*/upgrade\\.[A-Za-z0-9]{8}' -printf""",
                         """'.*/upgrade\\.[A-Za-z0-9]{8}' -exec test -e '{}/fw-menu' \\; -printf""",
                         "1.11.1 д7: чистятся только каталоги с копией fw-menu")
+
+# ---- 1.11.1: по отчёту агента, день 8, установщик
+# С2: адрес панели ::ffff:a.b.c.d/N проверяется как IPv4-сеть, слишком широкая сеть отклоняется.
+new_text = replace_once(new_text, '''    networks = [ipaddress.ip_network(value) for value in sys.argv[1:]]
+    if any(network.prefixlen == 0 for network in networks):
+        raise ValueError("сеть /0")''', '''    networks = []
+    for value in sys.argv[1:]:
+        network = ipaddress.ip_network(value)
+        if network.version == 6 and network.prefixlen >= 96 and network.network_address.ipv4_mapped is not None:
+            network = ipaddress.ip_network((network.network_address.ipv4_mapped, network.prefixlen - 96))
+        networks.append(network)
+    if any(network.prefixlen == 0 for network in networks):
+        raise ValueError("сеть /0")
+    if any(network.prefixlen < (4 if network.version == 4 else 7) for network in networks):
+        raise ValueError("слишком широкая сеть")''', "1.11.1 д8: ::ffff: и ширина в адресе панели")
 
 new_hashes = {}
 for key, marker in (("update", "FW_UPDATER_FILE"), ("menu", "FW_MENU_FILE"), ("seed", "FW_SEED_FILE")):

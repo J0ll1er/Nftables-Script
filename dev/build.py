@@ -7616,6 +7616,183 @@ menu = replace_once(menu, '''if __name__ == "__main__":
     sys.exit(status)
 ''', "1.11.1 д8: закрытый канал и закрытый stdout")
 
+# ---- 1.11.1: по отчёту агента, день 9 (один разборщик адресов вместо трёх; порты по именам из /etc/services; мелочи)
+# №1, №2, №8: trusted, LAN_ALLOW, API_ALLOW и extra.txt разбирает один Python-разборщик: то, что он принял, nft прочитает так же,
+# а всё непонятное (в том числе потерянное раньше молча) останавливает обновление с указанием записи.
+upd = replace_once(upd, '''split() { clean "$1" | grep -E "$V4" | sort -u > "$2"; clean "$1" | grep -E "$V6" | sort -u > "$3"; }
+''', r'''split() { clean "$1" | grep -E "$V4" | sort -u > "$2"; clean "$1" | grep -E "$V6" | sort -u > "$3"; }
+# split_addrs ИСТОЧНИК ФАЙЛ_V4 ФАЙЛ_V6 МЕТКА ИМЕНА [МИН_V4 МИН_V6]: один разбор адресов и подсетей (Unicode-пробелы, комментарии, BOM,
+# ::ffff: → IPv4, канонический вид для nft). ИМЕНА=1 — DDNS-имена пропускаются (их адреса приходят отдельно). Непонятная запись или
+# сеть уже МИН_ПРЕФИКСА останавливает обновление: молча терять адрес нельзя.
+split_addrs() {
+  local out
+  if ! out=$(python3 -I - "$1" "$2" "$3" "$4" "$5" "${6:-1}" "${7:-1}" 2>&1 <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
+import ipaddress
+import re
+import sys
+source, out4, out6, label, names, min4, min6 = sys.argv[1:8]
+limits = {4: int(min4), 6: int(min6)}
+NAME = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+found = {4: set(), 6: set()}
+try:
+    with open(source, "rb") as handle:
+        raw_bytes = handle.read()
+except OSError:
+    raw_bytes = b""
+text = raw_bytes.decode("utf-8", "surrogateescape").replace("﻿", "")
+for number, raw in enumerate(text.splitlines(), 1):
+    value = "".join(raw.partition("#")[0].split())
+    if not value:
+        continue
+    shown = value[:60].encode("utf-8", "backslashreplace").decode("utf-8", "replace")
+    try:
+        address, slash, prefix = value.partition("/")
+        if "%" in value:
+            raise ValueError("зона интерфейса")
+        if slash and not re.fullmatch(r"[1-9][0-9]{0,2}|0", prefix):
+            raise ValueError("префикс")
+        if ":" not in address and re.search(r"(^|\.)0[0-9]", address):
+            raise ValueError("ноль в начале числа")
+        network = ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        if names == "1" and NAME.match(value.lower()):
+            continue
+        sys.exit(f"{label}: «{shown}» (запись {number}) не похожа на адрес или подсеть (в IPv4 без нулей в начале чисел, без зоны интерфейса)")
+    if network.version == 6 and network.prefixlen >= 96 and network.network_address.ipv4_mapped is not None:
+        network = ipaddress.ip_network((network.network_address.ipv4_mapped, network.prefixlen - 96))
+    if network.prefixlen < limits[network.version]:
+        sys.exit(f"{label}: сеть «{shown}» (запись {number}) слишком широкая: она открыла бы доступ почти всем адресам")
+    found[network.version].add(network)
+for version, path in ((4, out4), (6, out6)):
+    with open(path, "w", encoding="utf-8") as handle:
+        for network in sorted(found[version], key=lambda item: (int(item.network_address), item.prefixlen)):
+            handle.write((str(network.network_address) if network.prefixlen == network.max_prefixlen else str(network)) + "\n")
+PY
+); then fail_keep "$out"; fi
+}
+''', "1.11.1 д9: split_addrs")
+upd = replace_once(upd, '''split "$TMP/tr_raw" "$TMP/tr4" "$TMP/tr6"
+''', '''split_addrs "$TMP/tr_raw" "$TMP/tr4" "$TMP/tr6" "trusted.txt и trusted.local.txt" 1
+split_addrs "$TMP/lan_raw" "$TMP/lan4" "$TMP/lan6" LAN_ALLOW 0
+''', "1.11.1 д9: trusted и LAN_ALLOW через split_addrs")
+upd = replace_once(upd, '''  split "$TMP/lan_raw" "$TMP/lan4" "$TMP/lan6"
+  set_def lan4''', '''  set_def lan4''', "1.11.1 д9: LAN_ALLOW разобран заранее")
+upd = replace_once(upd, '''printf '%s\\n' "$LAN_ALLOW" | tr ' ,' '\\n\\n' > "$TMP/lan_raw"''', '''printf '%s\\n' "$LAN_ALLOW" | tr ' ,\\t' '\\n\\n\\n' > "$TMP/lan_raw"''', "1.11.1 д9: табуляция в LAN_ALLOW")
+upd = replace_once(upd, '''echo "$API_ALLOW" | tr ' ,' '\\n\\n' > "$TMP/api_raw"''', '''echo "$API_ALLOW" | tr ' ,\\t' '\\n\\n\\n' > "$TMP/api_raw"''', "1.11.1 д9: табуляция в API_ALLOW")
+upd = swap_slice(upd, '''split "$TMP/api_raw" "$TMP/ap4" "$TMP/ap6"
+''', '''if [ -n "$API_PORTS" ] && [ ! -s "$TMP/ap4" ]''', '''split_addrs "$TMP/api_raw" "$TMP/ap4" "$TMP/ap6" API_ALLOW 0 4 7
+''', "1.11.1 д9: API_ALLOW через split_addrs")
+upd = replace_once(upd, '''clean "$DIR/extra.txt" >> "$TMP/scan_raw" 2>/dev/null
+''', '''if [ -f "$DIR/extra.txt" ]; then split_addrs "$DIR/extra.txt" "$TMP/extra_chk4" "$TMP/extra_chk6" extra.txt 0; fi
+clean "$DIR/extra.txt" >> "$TMP/scan_raw" 2>/dev/null
+''', "1.11.1 д9: extra.txt проверяется с номером записи")
+# №1б: байт не из UTF-8 в trusted даёт сообщение с самой записью, а не «codec can't decode».
+upd = replace_once(upd, "    for line in protected.read_text().splitlines():", '    for line in protected.read_text(encoding="utf-8", errors="replace").splitlines():', "1.11.1 д9: protected читается без падения на байтах")
+
+# №3: порт-имя может быть только UDP (ntp, netbios-ns), табуляция и перевод строки в списке портов — просто пробелы.
+upd = replace_once(upd, '''value=$(getent services "$token/tcp" 2>/dev/null | awk '{ split($2, a, "/"); print a[1]; exit }')''',
+                   '''value=$({ getent services "$token/tcp" || getent services "$token"; } 2>/dev/null | awk 'NF { split($2, a, "/"); print a[1]; exit }')''', "1.11.1 д9: имя порта из /etc/services")
+upd = replace_once(upd, '''  [ -n "$raw" ] || return 0
+  case "$raw" in''', '''  [ -n "$raw" ] || return 0
+  raw=${raw//[$'\\t\\r\\n']/ }
+  case "$raw" in''', "1.11.1 д9: норм. пробелы в портах")
+upd = replace_once(upd, "(табуляция, кавычки, «/» и т. п.)", "(кавычки, «/» и т. п.)", "1.11.1 д9: текст про недопустимые символы")
+upd = replace_once(upd, '''IFS=' ,' read -r -a tokens <<< "$2"''', '''IFS=' ,' read -r -a tokens <<< "${2//[$'\\t\\r\\n']/ }"''', "1.11.1 д9: port_listed: пробелы")
+menu = replace_once(menu, '''        'printf "%s\\\\n%s\\\\n%s\\\\n" "${GEO_PORTS:-}" "${API_PORTS:-}" "${HOOK:-input}"\'''',
+                    '''        'geo=${GEO_PORTS:-}; api=${API_PORTS:-}; printf "%s\\\\n%s\\\\n%s\\\\n" "${geo//[$\\'\\\\t\\\\r\\\\n\\']/ }" "${api//[$\\'\\\\t\\\\r\\\\n\\']/ }" "${HOOK:-input}"\'''', "1.11.1 д9: configured_ports: переводы строк")
+menu = replace_once(menu, '''            import socket
+            number = socket.getservbyname(token, "tcp")''', '''            import socket
+            try:
+                number = socket.getservbyname(token, "tcp")
+            except OSError:
+                number = socket.getservbyname(token)''', "1.11.1 д9: имя порта без протокола")
+
+# №4: ключ ищется после поля с опциями (в кавычках могут быть пробелы и слова «ssh-…»).
+menu = replace_once(menu, '''def public_key_blob(line):
+    if line.lstrip().startswith("#"):
+        return ""
+    fields = line.split()
+    for index, field in enumerate(fields[:-1]):
+        if field.startswith(("ssh-", "ecdsa-", "sk-")):
+            return fields[index + 1]
+    return ""
+''', '''AUTHORIZED_KEY_LINE = re.compile(r'^\\s*(?:(?:[^\\s"]|"(?:[^"\\\\]|\\\\.)*")+\\s+)?(?:ssh|ecdsa|sk)-\\S+\\s+([A-Za-z0-9+/]+=*)(?:\\s|$)')
+
+
+def public_key_blob(line):
+    if line.lstrip().startswith("#"):
+        return ""
+    match = AUTHORIZED_KEY_LINE.match(line)
+    return match.group(1) if match else ""
+''', "1.11.1 д9: ключ после опций")
+
+# №5, №6: BOM в кэше при сравнении размера; каталог на месте файла кэша.
+upd = replace_once(upd, "for line in Path(path).read_text().splitlines() if line.partition('#')[0].strip()]", "for line in Path(path).read_text(encoding='utf-8-sig').splitlines() if line.partition('#')[0].strip()]", "1.11.1 д9: BOM в growth_ok")
+upd = replace_once(upd, '''cache_valid() {
+  local cache=$1 label=$2
+''', '''cache_valid() {
+  local cache=$1 label=$2
+  if [ -d "$cache" ]; then note "WARN: на месте кэша $label лежит каталог, а не файл (удалите его вручную): источник в этот раз пропущен"; return 1; fi
+''', "1.11.1 д9: каталог вместо кэша (cache_valid)")
+upd = replace_once(upd, '''growth_ok() {
+  local fresh=$1 cache=$2 label=$3
+  cache_fresh "$cache" || return 0
+''', '''growth_ok() {
+  local fresh=$1 cache=$2 label=$3
+  if [ -d "$cache" ]; then note "WARN: на месте кэша $label лежит каталог, а не файл (удалите его вручную): сравнение размера пропущено"; return 0; fi
+  cache_fresh "$cache" || return 0
+''', "1.11.1 д9: каталог вместо кэша (growth_ok)")
+upd = replace_once(upd, '''    staged_cache=$(mktemp "$SCAN_CACHE/.new.XXXXXXXX") || fail_save "не создался временный файл для $name"''', '''    if [ -d "$SCAN_CACHE/$name" ]; then note "WARN: на месте кэша $name лежит каталог, кэш не сохранён (удалите каталог вручную)"; continue; fi
+    staged_cache=$(mktemp "$SCAN_CACHE/.new.XXXXXXXX") || fail_save "не создался временный файл для $name"''', "1.11.1 д9: каталог вместо кэша (сохранение)")
+upd = replace_once(upd, '''  staged_cache=$(mktemp "$DIR/.asn-new.XXXXXXXX") || fail_save "не создался временный файл для $name"''', '''  if [ -d "$DIR/asn_$name.cache" ]; then note "WARN: на месте кэша ASN $name лежит каталог, кэш не сохранён (удалите каталог вручную)"; continue; fi
+  staged_cache=$(mktemp "$DIR/.asn-new.XXXXXXXX") || fail_save "не создался временный файл для $name"''', "1.11.1 д9: каталог вместо кэша ASN (сохранение)")
+
+# №7, №10, №11: ошибка записи вывода, Ctrl+C и неизвестный аргумент в fw-menu.
+menu = replace_once(menu, '''    except BrokenPipeError:
+        pass
+    try:
+        if sys.stdout is not None:
+            sys.stdout.flush()
+    except (BrokenPipeError, ValueError):''', '''    except BrokenPipeError:
+        pass
+    except KeyboardInterrupt:
+        status = 130
+    try:
+        if sys.stdout is not None:
+            sys.stdout.flush()
+    except (OSError, ValueError):''', "1.11.1 д9: OSError при выводе и Ctrl+C")
+menu = replace_once(menu, '''    safe_sweep()
+    ensure_motd_notice()
+    entries = (''', '''    if sys.argv[1:]:
+        print(f"Неизвестный аргумент: {clean_text(' '.join(sys.argv[1:])[:60])}. Без аргументов открывается меню; для мониторинга: fw-menu --check, версия: fw-menu --version", file=sys.stderr)
+        raise SystemExit(2)
+    safe_sweep()
+    ensure_motd_notice()
+    entries = (''', "1.11.1 д9: неизвестный аргумент")
+
+# №13: версия и время проверки читаются независимо; цифры версии только ASCII.
+menu = replace_once(menu, 'VERSION_RE = re.compile(r"\\d{1,6}\\.\\d{1,6}\\.\\d{1,6}")', 'VERSION_RE = re.compile(r"\\d{1,6}\\.\\d{1,6}\\.\\d{1,6}", re.ASCII)', "1.11.1 д9: ASCII-цифры версии")
+menu = swap_slice(menu, "def load_latest_cache():\n", "def save_latest_cache(", '''def load_latest_cache():
+    import time
+    try:
+        data = json.loads(MOTD_CACHE.read_text(encoding="utf-8"))
+        version = str(data.get("version", ""))
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+        return "", 0.0
+    if not VERSION_RE.fullmatch(version):
+        version = ""  # не версия (в том числе число в тысячи цифр): как будто кэша нет
+    try:
+        checked = float(data.get("checked", 0))
+    except (ValueError, TypeError, OverflowError):
+        checked = 0.0
+    if not 0 <= checked < 1e12 or checked > time.time() + 86400:  # nan, inf, отрицательные, нелепо большие и из будущего: как будто проверки не было
+        checked = 0.0
+    return version, checked
+
+
+''', "1.11.1 д9: load_latest_cache")
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):
@@ -8034,6 +8211,24 @@ new_text = replace_once(new_text, '''    networks = [ipaddress.ip_network(value)
         raise ValueError("сеть /0")
     if any(network.prefixlen < (4 if network.version == 4 else 7) for network in networks):
         raise ValueError("слишком широкая сеть")''', "1.11.1 д8: ::ffff: и ширина в адресе панели")
+
+# ---- 1.11.1: по отчёту агента, день 9, установщик
+# №9: запятые, зона интерфейса и повторы в адресе панели; №10: Ctrl+C не оставляет трейсбеков и говорит, что состояние целое.
+new_text = replace_once(new_text, '''    for value in sys.argv[1:]:
+        network = ipaddress.ip_network(value)
+''', '''    for value in " ".join(sys.argv[1:]).replace(",", " ").split():
+        if "%" in value:
+            raise ValueError(f"{value}: укажи адрес без зоны интерфейса")
+        network = ipaddress.ip_network(value)
+''', "1.11.1 д9: запятые и зона в адресе панели")
+new_text = replace_once(new_text, '''print(" ".join(str(getattr(n.network_address, "ipv4_mapped", None) or n.network_address) if n.prefixlen == n.max_prefixlen else str(n) for n in networks))''',
+                        '''print(" ".join(dict.fromkeys(str(getattr(n.network_address, "ipv4_mapped", None) or n.network_address) if n.prefixlen == n.max_prefixlen else str(n) for n in networks)))''', "1.11.1 д9: повторы в адресе панели")
+new_text = replace_once(new_text, '''set -euo pipefail
+umask 022
+''', '''set -euo pipefail
+umask 022
+trap 'echo; echo "Установка прервана (Ctrl+C). Уже заменённые файлы остались, повторный запуск безопасен." >&2; exit 130' INT
+''', "1.11.1 д9: Ctrl+C в установщике")
 
 new_hashes = {}
 for key, marker in (("update", "FW_UPDATER_FILE"), ("menu", "FW_MENU_FILE"), ("seed", "FW_SEED_FILE")):

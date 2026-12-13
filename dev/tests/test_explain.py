@@ -1,4 +1,4 @@
-import json, subprocess, sys, textwrap, types
+import json, os, subprocess, sys, tempfile, textwrap, types
 src = open(__import__("pathlib").Path(__file__).resolve().parent.parent / "build" / "fw-menu").read()
 ns = {"__name__": "fwmenu_test"}
 exec(compile(src, "fw-menu", "exec"), ns)
@@ -32,8 +32,13 @@ api = '''tcp dport 2222 ip saddr != @ap4 counter drop comment "api-lock"
   tcp dport 2222 ip6 saddr != @ap6 counter drop comment "api-lock"
   tcp dport 2222 ip saddr @ap4 accept comment "api-allow"'''
 for hook, extra in (("input", api), ("prerouting", ""), ("input", "")):
-    open("/tmp/r.nft","w").write(rules(hook, extra))
-    out = subprocess.run(["unshare","-n","sh","-c","nft -f /tmp/r.nft && nft -j list table inet fw"],capture_output=True,text=True)
+    handle, rules_path = tempfile.mkstemp(suffix=".nft")
+    with os.fdopen(handle, "w") as rules_file:
+        rules_file.write(rules(hook, extra))
+    out = subprocess.run(["unshare","-n","sh","-c",f"nft -f {rules_path} && nft -j list table inet fw"],capture_output=True,text=True)
+    os.unlink(rules_path)
+    if out.returncode and hook == "prerouting" and "fib daddr" in out.stderr:
+        print("=====", hook, "пропуск: в ядре нет nft_fib (например, WSL)"); continue
     if out.returncode: print(out.stderr); sys.exit(1)
     print("=====", hook, "api" if extra else "noapi")
     ns["explain_rules"](json.loads(out.stdout)["nftables"])

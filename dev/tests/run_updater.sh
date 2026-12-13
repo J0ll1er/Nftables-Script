@@ -33,6 +33,8 @@ printf 'AS61280\nAS34500\n' > "$T/fw/asn.txt"
 # TEST_DDNS_CACHE="имя IP": кэш DDNS со свежей отметкой времени (нужен, когда DNS имени не знает).
 [ -z "${TEST_DDNS_CACHE:-}" ] || printf '%s %s\n' "$TEST_DDNS_CACHE" "$(date +%s)" > "$T/fw/ddns-cache.txt"
 [ "${TEST_LAN+x}" != x ] || printf 'LAN_ALLOW="%s"\n' "$TEST_LAN" >> "$T/fw/fw.conf"
+# TEST_CACHE_DIR=имя: на месте файла кэша лежит каталог.
+[ -z "${TEST_CACHE_DIR:-}" ] || mkdir -p "$T/fw/scanner-cache/$TEST_CACHE_DIR"
 [ -z "${TEST_CACHE_NAME:-}" ] || printf '%s\n' "${TEST_CACHE_CONTENT:-192.0.2.1}" > "$T/fw/scanner-cache/$TEST_CACHE_NAME"
 [ -z "${TEST_CACHE_AGE_DAYS:-}" ] || python3 - "$T/fw/scanner-cache/$TEST_CACHE_NAME" "$TEST_CACHE_AGE_DAYS" <<'PY'
 import os, sys, time

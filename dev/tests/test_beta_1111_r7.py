@@ -109,7 +109,7 @@ class PortsForNft(unittest.TestCase):
                 self.assertNotIn("Traceback", text)
 
     def test_geo_ports_are_checked_the_same_way(self):
-        for index, ports in enumerate(("'026'", "'443 \"ssh\"'", "$'443\\t8443'")):
+        for index, ports in enumerate(("'026'", "'443 \"ssh\"'")):
             with self.subTest(ports=ports):
                 text = run_updater(f"r7_geo_{index}", TEST_CONF_APPEND=f"GEO_PORTS={ports}")
                 self.assertIn("ИТОГ: ОШИБКА", text)
@@ -269,7 +269,7 @@ class VersionCacheOddNumbers(unittest.TestCase):
             return menu.load_latest_cache()
 
     def test_huge_integer(self):
-        self.assertEqual(self.read('{"version": "1.2.3", "checked": ' + "9" * 400 + "}"), ("", 0.0))
+        self.assertEqual(self.read('{"version": "1.2.3", "checked": ' + "9" * 400 + "}"), ("1.2.3", 0.0))
 
     def test_nan_and_infinity(self):
         for value in ("NaN", "Infinity", "-Infinity", "1e999", "-5"):

@@ -140,7 +140,7 @@ class BrokenListCache(unittest.TestCase):
                            SCEN_RIPE_PREFIXES="203.0.113.0/24 198.51.100.0/24")
         self.assertNotIn("Traceback", text)
         self.assertNotIn("Error in sys.excepthook", text)
-        self.assertIn("кэш AS61280 повреждён и удалён", text)
+        self.assertIn("кэш AS61280 повреждён", text)
         self.assertNotIn("аномальный размер списка AS61280", text)
         self.assertNotIn("ИТОГ: ОШИБКА", text)
 
@@ -274,6 +274,7 @@ class RollbackCopiesKeepTheNewOne(unittest.TestCase):
             for index in range(12):
                 path = root / f"upgrade.{chr(65 + index) * 8}"
                 path.mkdir()
+                (path / "fw-menu").write_text("x")
                 os.utime(path, (4_000_000_000 + index, 4_000_000_000 + index))  # «будущее»
                 old.append(path)
             new = root / "upgrade.newnewnw"
@@ -290,6 +291,7 @@ class RollbackCopiesKeepTheNewOne(unittest.TestCase):
             for index in range(13):
                 path = root / f"upgrade.{chr(65 + index) * 8}"
                 path.mkdir()
+                (path / "fw-menu").write_text("x")
                 os.utime(path, (1_000_000 + index, 1_000_000 + index))
             (root / "upgrade.my-notes").write_text("x")           # файл с похожим именем
             (root / "upgrade.personal").mkdir()                   # каталог другой длины
@@ -299,7 +301,7 @@ class RollbackCopiesKeepTheNewOne(unittest.TestCase):
             left = {path.name for path in root.iterdir()}
         for name in ("upgrade.my-notes", "upgrade.personal", "upgrade.ABCD1234", "upgrade.with-dash"):
             self.assertIn(name, left)
-        copies = [name for name in left if re.fullmatch(r"upgrade\.[A-Za-z0-9]{8}", name) and name != "upgrade.ABCD1234"]
+        copies = [name for name in left if re.fullmatch(r"upgrade\.[A-Za-z0-9]{8}", name) and name not in ("upgrade.ABCD1234", "upgrade.personal")]
         self.assertEqual(len(copies), 10)
 
     def test_ten_or_fewer_copies_are_untouched(self):

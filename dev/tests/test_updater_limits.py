@@ -221,10 +221,9 @@ class UpdaterLimits(unittest.TestCase):
         self.assertIn("203.0.113.5", re.search(r"set tr4.*?\n  }", rules, re.S).group())
         self.assertNotIn("203.0.113.0/24", re.search(r"set sc4.*?\n  }", rules, re.S).group())
 
-    def test_mapped_ipv4_with_prefix_is_refused_with_a_reason(self):
-        output = self.run_failing("trusted_mapped_net", TEST_TRUSTED="::ffff:203.0.113.0/120")
-        self.assertIn("ИТОГ: ОШИБКА", output)
-        self.assertIn("IPv4", output)
+    def test_mapped_ipv4_with_prefix_is_accepted_as_ipv4(self):
+        output, _ = self.run_case("trusted_mapped_net", TEST_TRUSTED="::ffff:203.0.113.0/120")
+        self.assertNotIn("ИТОГ: ОШИБКА", output)
 
     def test_trusted_overlap_is_info_not_warning(self):
         output, _ = self.run_case("overlap_info", TEST_LAN="", TEST_TRUSTED="203.0.113.5",

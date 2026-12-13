@@ -167,7 +167,7 @@ on_exit() {
 trap on_exit EXIT
 # strip_ctl: убирает из потока управляющие символы C0, C1 и символы смены направления текста (RLO и подобные).
 strip_ctl() {
-  tr -d '\000-\010\013-\037\177' | LC_ALL=C sed -E 's/\xC2[\x80-\x9F]//g; s/\xE2\x80[\x8E\x8F\xAA-\xAE]//g; s/\xE2\x81[\xA6-\xA9]//g'
+  tr -d '\000-\010\013-\037\177' | LC_ALL=C sed -E 's/\xC2[\x80-\x9F]//g; s/\xE2\x80[\x8E\x8F\xAA-\xAE]//g; s/\xE2\x81[\xA6-\xA9]//g; s/\xD8\x9C//g'
 }
 note() {
   # Строка может содержать чужой текст (список, ответ API): режем длину и убираем управляющие символы, чтобы ESC не дошёл до терминала.
@@ -271,6 +271,8 @@ if [ -f "$DIR/local.conf" ]; then
 fi
 ZKEEN_URL="${ZKEEN_URL:-https://github.com/jameszeroX/zkeen-ip/releases/latest/download/zkeenip.dat}"
 GEO_TAG="${GEO_TAG:-ru}"; MIN_RU="${MIN_RU:-1000}"
+case "$MIN_RU" in ''|*[!0-9]*) fail_keep "MIN_RU должен быть целым числом, а в fw.conf стоит «${MIN_RU:0:40}»" ;; esac
+[ "${#MIN_RU}" -le 9 ] || fail_keep "MIN_RU слишком велико"
 [ -n "${GEO_PORTS:-}" ] || fail_keep "в fw.conf не задан GEO_PORTS (порты под геофильтром)"
 API_PORTS="${API_PORTS:-}"; API_ALLOW="${API_ALLOW:-}"
 LAN_ALLOW="${LAN_ALLOW-}"
@@ -366,17 +368,35 @@ debom() { LC_ALL=C sed 's/\xEF\xBB\xBF//g' "$@"; }   # метка порядка
 unmap_hex() {
   awk '
     function hx(s,  i, v) { v = 0; s = tolower(s); for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return v }
+    function zeros(s) { return s ~ /^0+$/ && length(s) <= 4 }
+    function dotted(s,  a) {
+      if (s !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) return 0
+      split(s, a, ".")
+      return length(a[1]) <= 3 && length(a[2]) <= 3 && length(a[3]) <= 3 && length(a[4]) <= 3 && a[1] + 0 <= 255 && a[2] + 0 <= 255 && a[3] + 0 <= 255 && a[4] + 0 <= 255
+    }
     {
       base = $0; pref = ""; slash = index($0, "/")
       if (slash) { base = substr($0, 1, slash - 1); pref = substr($0, slash + 1) }
-      n = split(base, p, ":")
-      if (n == 5 && p[1] == "" && p[2] == "" && tolower(p[3]) == "ffff" && p[4] ~ /^[0-9a-fA-F]+$/ && p[5] ~ /^[0-9a-fA-F]+$/ \
-          && length(p[4]) <= 4 && length(p[5]) <= 4 && (pref == "" || (pref ~ /^[0-9]+$/ && pref + 0 >= 96 && pref + 0 <= 128))) {
-        hi = hx(p[4]); lo = hx(p[5])
-        out = sprintf("%d.%d.%d.%d", int(hi / 256), hi % 256, int(lo / 256), lo % 256)
+      n = split(base, p, ":"); out = ""
+      if (pref == "" || (pref ~ /^[0-9]+$/ && pref + 0 >= 96 && pref + 0 <= 128)) {
+        # ::ffff:cb00:710a, 0:0:0:0:0:ffff:cb00:710a, ::ffff:203.0.113.10, 0:0:0:0:0:ffff:203.0.113.10
+        first = 0; parts = 0
+        if (n == 5 && p[1] == "" && p[2] == "" && tolower(p[3]) == "ffff") { first = 4; parts = 2 }
+        else if (n == 8 && zeros(p[1]) && zeros(p[2]) && zeros(p[3]) && zeros(p[4]) && zeros(p[5]) && tolower(p[6]) == "ffff") { first = 7; parts = 2 }
+        else if (n == 4 && p[1] == "" && p[2] == "" && tolower(p[3]) == "ffff") { first = 4; parts = 1 }
+        else if (n == 7 && zeros(p[1]) && zeros(p[2]) && zeros(p[3]) && zeros(p[4]) && zeros(p[5]) && tolower(p[6]) == "ffff") { first = 7; parts = 1 }
+        if (parts == 2 && p[first] ~ /^[0-9a-fA-F]+$/ && p[first + 1] ~ /^[0-9a-fA-F]+$/ && length(p[first]) <= 4 && length(p[first + 1]) <= 4) {
+          hi = hx(p[first]); lo = hx(p[first + 1])
+          out = sprintf("%d.%d.%d.%d", int(hi / 256), hi % 256, int(lo / 256), lo % 256)
+        } else if (parts == 1 && dotted(p[first])) {
+          out = p[first]
+        }
+      }
+      if (out == "") print $0
+      else {
         if (pref != "" && pref + 0 < 128) out = out "/" (pref - 96)
         print out
-      } else print $0
+      }
     }'
 }
 clean() { debom "$@" 2>/dev/null | sed -E 's/#.*//; s/[[:space:]]//g; s/^::[fF]{4}:([0-9]+(\.[0-9]+){3})$/\1/' | grep -v '^$' | unmap_hex; }
@@ -440,7 +460,7 @@ label = os.environ.get("FW_WIDE_LABEL", "")
 skipped = []
 if okfile:
     try:
-        for raw_ok in Path(okfile).read_text(encoding="utf-8").splitlines():
+        for raw_ok in Path(okfile).read_text(encoding="utf-8", errors="replace").splitlines():
             text_ok = raw_ok.partition("#")[0].strip()
             if text_ok:
                 try:
@@ -497,6 +517,30 @@ PY
     return 1
   fi
 }
+# drop_cache ФАЙЛ: удаляет повреждённый кэш; при --dry ничего не трогает.
+drop_cache() { [ "$DRY" = 1 ] || rm -f -- "$1"; }
+# cache_valid ФАЙЛ ИМЯ: кэш пригоден, если каждая строка — сеть, как её прочитает normalize_scanners. Иначе он удаляется (при --dry остаётся).
+cache_valid() {
+  local cache=$1 label=$2
+  if python3 -I - "$cache" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
+import ipaddress
+from pathlib import Path
+import sys
+try:
+    for raw in Path(sys.argv[1]).read_text(encoding="utf-8-sig").splitlines():
+        value = raw.partition("#")[0].strip()
+        if value and ipaddress.ip_network(value).prefixlen == 0:
+            raise ValueError("0")
+except (OSError, ValueError, RecursionError):
+    sys.exit(1)
+PY
+  then return 0; fi
+  drop_cache "$cache"
+  if [ "$DRY" = 1 ]; then note "WARN: кэш $label повреждён, источник в этот раз пропущен (при --dry кэш не удаляется)"
+  else note "WARN: кэш $label повреждён и удалён, источник в этот раз пропущен"; fi
+  return 1
+}
 growth_ok() {
   local fresh=$1 cache=$2 label=$3
   cache_fresh "$cache" || return 0
@@ -523,7 +567,10 @@ sys.exit(0 if all(not previous or keep * previous <= current <= growth * previou
 PY
   case "$rc" in
     0) return 0 ;;
-    2) rm -f -- "$cache"; note "WARN: кэш $label повреждён и удалён, сравнение размера пропущено"; return 0 ;;
+    2) drop_cache "$cache"
+       if [ "$DRY" = 1 ]; then note "WARN: кэш $label повреждён, сравнение размера пропущено (при --dry кэш не удаляется)"
+       else note "WARN: кэш $label повреждён и удалён, сравнение размера пропущено"; fi
+       return 0 ;;
     *) rm -f -- "$fresh"; note "WARN: аномальный размер списка $label, использую кэш"; return 1 ;;
   esac
 }
@@ -548,7 +595,7 @@ label = os.environ.get("FW_WIDE_LABEL", "")
 skipped = []
 if okfile:
     try:
-        for raw_ok in Path(okfile).read_text(encoding="utf-8").splitlines():
+        for raw_ok in Path(okfile).read_text(encoding="utf-8", errors="replace").splitlines():
             text_ok = raw_ok.partition("#")[0].strip()
             if text_ok:
                 try:
@@ -935,7 +982,7 @@ for index in "${!SCAN_FILES[@]}"; do
   if fetch_scanner_file "$spec" "$fresh" && growth_ok "$fresh" "$SCAN_CACHE/$name" "$label"; then
     source_list="$fresh"
     ok=$((ok+1))
-  elif cache_fresh "$SCAN_CACHE/$name"; then
+  elif cache_fresh "$SCAN_CACHE/$name" && cache_valid "$SCAN_CACHE/$name" "$label"; then
     source_list="$SCAN_CACHE/$name"
     cached=$((cached+1))
     note "WARN: источник $label недоступен или пуст, использую кэш"
@@ -966,7 +1013,7 @@ for asn in $(clean "$DIR/asn.txt"); do
   fi
   if [ -s "$fresh" ]; then
     asn_source="$fresh"
-  elif cache_fresh "$asn_cache"; then
+  elif cache_fresh "$asn_cache" && cache_valid "$asn_cache" "$asn"; then
     asn_source="$asn_cache"
     asn_cached=$((asn_cached+1))
     if [ "$asn_anomaly" = 1 ]; then
@@ -1113,7 +1160,7 @@ PY_DDNS
 ddns_resolve
 # Исключить из внешних блокировок сети, которые затрагивают доверенные или LAN.
 printf '%s\n' "$LAN_ALLOW" | tr ' ,' '\n\n' > "$TMP/lan_raw"
-{ cat "$TMP/lan_raw" "$TMP/ddns_ips"; debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null; } > "$TMP/protected_raw"
+{ unmap_hex < "$TMP/lan_raw"; cat "$TMP/ddns_ips"; debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null | sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' | unmap_hex; } > "$TMP/protected_raw"
 if ! removed=$(python3 -I - "$TMP/scan_normalized" "$TMP/protected_raw" 2>"$TMP/overlap.err" <<'PY'
 import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
 import ipaddress
@@ -1198,6 +1245,36 @@ port_listed() {
   done
   return 1
 }
+# norm_ports ИМЯ: приводит список портов в переменной к виду «22 443 8000-8100» (десятичные числа, диапазоны), иначе останавливает обновление.
+norm_ports() {
+  local name=$1 raw=${!1} token low high out="" part bad=""
+  local -a tokens
+  [ -n "$raw" ] || return 0
+  case "$raw" in
+    *[!0-9A-Za-z\ ,._+-]*) fail_keep "в $name есть недопустимые символы (табуляция, кавычки, «/» и т. п.): пишите порты через пробел десятичными числами, например «443 8443»" ;;
+  esac
+  IFS=' ,' read -r -a tokens <<< "$raw"
+  for token in ${tokens[@]+"${tokens[@]}"}; do
+    if [[ "$token" =~ ^([^-]+)-([^-]+)$ ]]; then low=${BASH_REMATCH[1]}; high=${BASH_REMATCH[2]}; else low=$token; high=""; fi
+    for part in "$low" $high; do
+      if [[ "$part" =~ ^0[0-9]+$ ]]; then bad="запись «$part» с нулём в начале nft прочитает как восьмеричное число"; fi
+    done
+    [ -z "$bad" ] || fail_keep "$name: $bad; пишите порты десятичными числами без нулей в начале"
+    low=$(port_num "$low"); [[ "$low" =~ ^[0-9]+$ ]] || fail_keep "$name: не понял запись «${token:0:40}»; пишите порты десятичными числами"
+    if [ -n "$high" ]; then
+      high=$(port_num "$high"); [[ "$high" =~ ^[0-9]+$ ]] || fail_keep "$name: не понял запись «${token:0:40}»; пишите порты десятичными числами"
+      [ "$low" -ge 1 ] && [ "$high" -le 65535 ] && [ "$low" -le "$high" ] || fail_keep "$name: диапазон «${token:0:40}» вне 1–65535"
+      out="$out $low-$high"
+    else
+      [ "$low" -ge 1 ] && [ "$low" -le 65535 ] || fail_keep "$name: порт «${token:0:40}» вне 1–65535"
+      out="$out $low"
+    fi
+  done
+  [ -n "$out" ] || fail_keep "в $name нет ни одного порта"
+  printf -v "$name" '%s' "${out# }"
+}
+norm_ports GEO_PORTS
+norm_ports API_PORTS
 for ssh_port in $ssh_ports_now; do
   if port_listed "$ssh_port" "$GEO_PORTS"; then
     note "WARN: порт SSH $ssh_port входит в GEO_PORTS — вход по SSH будет только из России и с доверенных адресов; если так не задумано, уберите порт из GEO_PORTS"
@@ -3905,7 +3982,7 @@ WIDE_OK = DIRECTORY / "wide-ok.txt"
 def read_wide_networks(path, with_source=False):
     result = []
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return result
     for line in lines:
@@ -4469,6 +4546,8 @@ def remove_authorized_key(user, public_line):
             raise
         try:
             blob = public_key_blob(public_line)
+            if not blob:
+                return  # нет отпечатка: искать нечего, иначе совпали бы любые строки без ключа
             lines = read_key_file(descriptor, path).splitlines(keepends=True)
             kept = [line for line in lines if public_key_blob(line.decode("utf-8", "replace")) != blob]
             if len(kept) != len(lines):
@@ -5175,8 +5254,11 @@ def load_latest_cache():
         version = str(data.get("version", ""))
         if not VERSION_RE.fullmatch(version):
             version = ""  # не версия (в том числе число в тысячи цифр): как будто кэша нет
-        return version, float(data.get("checked", 0))
-    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+        checked = float(data.get("checked", 0))
+        if not 0 <= checked < 1e12:  # nan, inf, отрицательные и нелепо большие значения: как будто проверки не было
+            checked = 0.0
+        return version, checked
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError):
         return "", 0.0
 
 
@@ -5440,12 +5522,8 @@ def configure_api():
     session = ssh_session_sockets()
     ssh_now = {str(port) for port in ssh_ports()} | ({str(session[0][1])} if session and session[0][1] else set())
     if set(ports) & ssh_now:
-        client = admin_address()
-        if not client:
-            print("Не удалось определить адрес, с которого ты подключён. Порт совпадает с SSH: "
-                  "убедись, что твой адрес есть в списке, иначе потеряешь доступ.")
-        elif not any(ipaddress.ip_address(client) in network for network in networks):
-            raise ValueError(f"указан порт SSH. Добавь адрес текущего подключения ({client}).")
+        raise ValueError("порт SSH нельзя указывать среди портов управления: SSH остался бы открыт только адресам из этого списка, "
+                         "а обновление правил такой выбор отклоняет. Укажи другие порты")
 
     addresses = [network_text(network) for network in networks]
     port_list, address_list = " ".join(ports), " ".join(addresses)
@@ -6588,7 +6666,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 FW_MENU_FILE
 
 # Стартовый кэш списков сканеров: первый запуск не зависит от доступности их источников.
@@ -8367,8 +8449,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '44c4c3c9aa262e80fc5b6ad7121377c23a0d1b178e831fffcc0efc0df1c6c1a8' "$stage/update-fw.sh" \
-    'b4085b776fa63a3ec709a1f6fca252d92ea7ae1390e23ebbffecbc88ddedd974' "$stage/fw-menu" \
+    'b46df48509f1040566b0d8028966989bb2294492ae9678a2f5ed72fd3c2f1dbc' "$stage/update-fw.sh" \
+    'e960d522be5f093038283cfbf2c561a47d83ae4d0b1c854b5b6fe5e78d473163' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1
@@ -8466,7 +8548,7 @@ if [ "$mode" = upgrade ]; then
   done
   # Копий отката хранится не больше 10: самые старые удаляются, только что созданная остаётся.
   # Считаются только каталоги upgrade.XXXXXXXX (так их называет mktemp); только что созданная не удаляется, даже если у старых «будущее» время.
-  find /root/fw-rollbacks -maxdepth 1 -type d -regextype posix-extended -regex '.*/upgrade\.[A-Za-z0-9]{8}' -printf '%T@ %p\n' 2>/dev/null \
+  find /root/fw-rollbacks -maxdepth 1 -type d -regextype posix-extended -regex '.*/upgrade\.[A-Za-z0-9]{8}' -exec test -e '{}/fw-menu' \; -printf '%T@ %p\n' 2>/dev/null \
     | sort -rn | cut -d' ' -f2- | grep -vxF -- "$backup" | tail -n +10 | while IFS= read -r old_backup; do
     rm -rf -- "$old_backup"
   done || true

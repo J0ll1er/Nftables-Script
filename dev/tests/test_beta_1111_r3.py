@@ -747,7 +747,7 @@ class AddressesAndSsh(Base):
         self.menu.read_lines = lambda path: []
         self.assertEqual(self.menu.ssh_ports(), [22])
 
-    def test_api_port_equal_to_the_ports_of_the_current_session_needs_the_admin_address(self):
+    def test_api_port_equal_to_the_ports_of_the_current_session_is_refused(self):
         answers = ["2222", "203.0.113.5", "да"]
         self.menu.input = lambda prompt="": answers.pop(0)
         self.menu.probe_output = lambda *command, **kwargs: ""
@@ -755,7 +755,7 @@ class AddressesAndSsh(Base):
         with mock.patch.dict(os.environ, {"SSH_CONNECTION": "198.51.100.7 50000 192.0.2.1 2222"}), \
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError) as caught:
             self.menu.configure_api()
-        self.assertIn("198.51.100.7", str(caught.exception))
+        self.assertIn("порт SSH", str(caught.exception))
 
     def test_ddns_name_cache_counts_as_trusted(self):
         (self.dir / "trusted.txt").write_text("home.example.com\n")

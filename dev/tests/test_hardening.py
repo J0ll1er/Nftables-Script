@@ -91,10 +91,9 @@ class MenuNetworks(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.configure("198.51.100.9", ["22", "203.0.113.0/24"])
 
-    def test_api_on_the_ssh_port_with_the_admin_included_goes_on(self):
-        from unittest import mock
-        with mock.patch.object(self.menu, "write_text_atomic"), \
-                mock.patch.object(self.menu, "DIRECTORY", Path(tempfile.mkdtemp())):
+    def test_api_on_the_ssh_port_is_refused_even_with_the_admin_included(self):
+        # Обновление правил отклоняет порт SSH в API_PORTS, поэтому меню не даёт его сохранить (день 7, С5).
+        with self.assertRaises(ValueError):
             self.configure("198.51.100.9", ["22", "198.51.100.0/24", "нет"])
 
     def test_ordinary_networks_are_accepted(self):

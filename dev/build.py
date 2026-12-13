@@ -7215,6 +7215,206 @@ DIRECTORY = Path("/opt/fw")
 TRUSTED = DIRECTORY / "trusted.txt"''', "1.11.1 д6: чистое окружение python у дочерних процессов")
 
 
+# ---- 1.11.1: по отчёту агента, день 7 (порты для nft строятся из чисел, ::ffff: в любой записи, битый кэш при лежащем источнике,
+#      меню и обновлялка согласованы по порту SSH, MIN_RU, UTF-8 в wide-ok, bidi U+061C, --dry ничего не удаляет)
+
+# С3: ::ffff: может быть записан развёрнуто (0:0:0:0:0:ffff:…) и точечно с префиксом (::ffff:1.2.3.0/120): раньше такие записи
+# уходили в наборы IPv6 или молча терялись. Теперь все формы превращаются в IPv4.
+upd = replace_once(upd, r'''unmap_hex() {
+  awk '
+    function hx(s,  i, v) { v = 0; s = tolower(s); for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return v }
+    {
+      base = $0; pref = ""; slash = index($0, "/")
+      if (slash) { base = substr($0, 1, slash - 1); pref = substr($0, slash + 1) }
+      n = split(base, p, ":")
+      if (n == 5 && p[1] == "" && p[2] == "" && tolower(p[3]) == "ffff" && p[4] ~ /^[0-9a-fA-F]+$/ && p[5] ~ /^[0-9a-fA-F]+$/ \
+          && length(p[4]) <= 4 && length(p[5]) <= 4 && (pref == "" || (pref ~ /^[0-9]+$/ && pref + 0 >= 96 && pref + 0 <= 128))) {
+        hi = hx(p[4]); lo = hx(p[5])
+        out = sprintf("%d.%d.%d.%d", int(hi / 256), hi % 256, int(lo / 256), lo % 256)
+        if (pref != "" && pref + 0 < 128) out = out "/" (pref - 96)
+        print out
+      } else print $0
+    }'
+}''', r'''unmap_hex() {
+  awk '
+    function hx(s,  i, v) { v = 0; s = tolower(s); for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return v }
+    function zeros(s) { return s ~ /^0+$/ && length(s) <= 4 }
+    function dotted(s,  a) {
+      if (s !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) return 0
+      split(s, a, ".")
+      return length(a[1]) <= 3 && length(a[2]) <= 3 && length(a[3]) <= 3 && length(a[4]) <= 3 && a[1] + 0 <= 255 && a[2] + 0 <= 255 && a[3] + 0 <= 255 && a[4] + 0 <= 255
+    }
+    {
+      base = $0; pref = ""; slash = index($0, "/")
+      if (slash) { base = substr($0, 1, slash - 1); pref = substr($0, slash + 1) }
+      n = split(base, p, ":"); out = ""
+      if (pref == "" || (pref ~ /^[0-9]+$/ && pref + 0 >= 96 && pref + 0 <= 128)) {
+        # ::ffff:cb00:710a, 0:0:0:0:0:ffff:cb00:710a, ::ffff:203.0.113.10, 0:0:0:0:0:ffff:203.0.113.10
+        first = 0; parts = 0
+        if (n == 5 && p[1] == "" && p[2] == "" && tolower(p[3]) == "ffff") { first = 4; parts = 2 }
+        else if (n == 8 && zeros(p[1]) && zeros(p[2]) && zeros(p[3]) && zeros(p[4]) && zeros(p[5]) && tolower(p[6]) == "ffff") { first = 7; parts = 2 }
+        else if (n == 4 && p[1] == "" && p[2] == "" && tolower(p[3]) == "ffff") { first = 4; parts = 1 }
+        else if (n == 7 && zeros(p[1]) && zeros(p[2]) && zeros(p[3]) && zeros(p[4]) && zeros(p[5]) && tolower(p[6]) == "ffff") { first = 7; parts = 1 }
+        if (parts == 2 && p[first] ~ /^[0-9a-fA-F]+$/ && p[first + 1] ~ /^[0-9a-fA-F]+$/ && length(p[first]) <= 4 && length(p[first + 1]) <= 4) {
+          hi = hx(p[first]); lo = hx(p[first + 1])
+          out = sprintf("%d.%d.%d.%d", int(hi / 256), hi % 256, int(lo / 256), lo % 256)
+        } else if (parts == 1 && dotted(p[first])) {
+          out = p[first]
+        }
+      }
+      if (out == "") print $0
+      else {
+        if (pref != "" && pref + 0 < 128) out = out "/" (pref - 96)
+        print out
+      }
+    }'
+}''', "1.11.1 д7: ::ffff: в развёрнутом и точечном виде с префиксом")
+
+# С2: проверка пересечений с trusted/LAN_ALLOW читала сырые строки и отказывала на ::ffff:…/120, а сборка списков такую запись принимает.
+upd = replace_once(upd, r'''{ cat "$TMP/lan_raw" "$TMP/ddns_ips"; debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null; } > "$TMP/protected_raw"''',
+                   r'''{ unmap_hex < "$TMP/lan_raw"; cat "$TMP/ddns_ips"; debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" 2>/dev/null | sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' | unmap_hex; } > "$TMP/protected_raw"''',
+                   "1.11.1 д7: проверка пересечений видит trusted в том же виде, что и сборка")
+
+# Н8: U+061C (ARABIC LETTER MARK) тоже меняет направление текста.
+upd = replace_once(upd, "s/\\xE2\\x81[\\xA6-\\xA9]//g'", "s/\\xE2\\x81[\\xA6-\\xA9]//g; s/\\xD8\\x9C//g'", "1.11.1 д7: strip_ctl убирает U+061C")
+
+# Н4: нечисловой MIN_RU молча отключал проверку полноты геобазы.
+upd = replace_once(upd, '''GEO_TAG="${GEO_TAG:-ru}"; MIN_RU="${MIN_RU:-1000}"
+''', '''GEO_TAG="${GEO_TAG:-ru}"; MIN_RU="${MIN_RU:-1000}"
+case "$MIN_RU" in ''|*[!0-9]*) fail_keep "MIN_RU должен быть целым числом, а в fw.conf стоит «${MIN_RU:0:40}»" ;; esac
+[ "${#MIN_RU}" -le 9 ] || fail_keep "MIN_RU слишком велико"
+''', "1.11.1 д7: MIN_RU — целое число")
+
+# Н3: не-UTF-8 в wide-ok.txt обнулял весь файл молча; теперь плохие строки пропускаются по одной.
+_wide_old = 'for raw_ok in Path(okfile).read_text(encoding="utf-8").splitlines():'
+assert upd.count(_wide_old) == 2, "1.11.1 д7: wide-ok.txt: ожидалось два чтения"
+upd = upd.replace(_wide_old, 'for raw_ok in Path(okfile).read_text(encoding="utf-8", errors="replace").splitlines():')
+
+# Н9 и С4: повреждённый кэш при --dry не удаляется; при лежащем источнике он больше не роняет обновление.
+upd = replace_once(upd, '''growth_ok() {
+  local fresh=$1 cache=$2 label=$3''', r'''# drop_cache ФАЙЛ: удаляет повреждённый кэш; при --dry ничего не трогает.
+drop_cache() { [ "$DRY" = 1 ] || rm -f -- "$1"; }
+# cache_valid ФАЙЛ ИМЯ: кэш пригоден, если каждая строка — сеть, как её прочитает normalize_scanners. Иначе он удаляется (при --dry остаётся).
+cache_valid() {
+  local cache=$1 label=$2
+  if python3 -I - "$cache" <<'PY'
+import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
+import ipaddress
+from pathlib import Path
+import sys
+try:
+    for raw in Path(sys.argv[1]).read_text(encoding="utf-8-sig").splitlines():
+        value = raw.partition("#")[0].strip()
+        if value and ipaddress.ip_network(value).prefixlen == 0:
+            raise ValueError("0")
+except (OSError, ValueError, RecursionError):
+    sys.exit(1)
+PY
+  then return 0; fi
+  drop_cache "$cache"
+  if [ "$DRY" = 1 ]; then note "WARN: кэш $label повреждён, источник в этот раз пропущен (при --dry кэш не удаляется)"
+  else note "WARN: кэш $label повреждён и удалён, источник в этот раз пропущен"; fi
+  return 1
+}
+growth_ok() {
+  local fresh=$1 cache=$2 label=$3''', "1.11.1 д7: cache_valid и drop_cache")
+upd = replace_once(upd, '''    2) rm -f -- "$cache"; note "WARN: кэш $label повреждён и удалён, сравнение размера пропущено"; return 0 ;;''',
+                   '''    2) drop_cache "$cache"
+       if [ "$DRY" = 1 ]; then note "WARN: кэш $label повреждён, сравнение размера пропущено (при --dry кэш не удаляется)"
+       else note "WARN: кэш $label повреждён и удалён, сравнение размера пропущено"; fi
+       return 0 ;;''', "1.11.1 д7: growth_ok не удаляет кэш при --dry")
+upd = replace_once(upd, '''  elif cache_fresh "$SCAN_CACHE/$name"; then''', '''  elif cache_fresh "$SCAN_CACHE/$name" && cache_valid "$SCAN_CACHE/$name" "$label"; then''', "1.11.1 д7: кэш списка проверяется")
+upd = replace_once(upd, '''  elif cache_fresh "$asn_cache"; then''', '''  elif cache_fresh "$asn_cache" && cache_valid "$asn_cache" "$asn"; then''', "1.11.1 д7: кэш ASN проверяется")
+
+# С1: nft читает 026 как восьмеричное число, а также 0x00016, "ssh" и 22/16; bash этих записей не знает, и порт SSH проходил проверку.
+# Теперь все порты приводятся к десятичным числам и в nft уходит уже готовый список; неоднозначные записи отклоняются.
+upd = replace_once(upd, '''for ssh_port in $ssh_ports_now; do
+  if port_listed "$ssh_port" "$GEO_PORTS"; then''', r'''# norm_ports ИМЯ: приводит список портов в переменной к виду «22 443 8000-8100» (десятичные числа, диапазоны), иначе останавливает обновление.
+norm_ports() {
+  local name=$1 raw=${!1} token low high out="" part bad=""
+  local -a tokens
+  [ -n "$raw" ] || return 0
+  case "$raw" in
+    *[!0-9A-Za-z\ ,._+-]*) fail_keep "в $name есть недопустимые символы (табуляция, кавычки, «/» и т. п.): пишите порты через пробел десятичными числами, например «443 8443»" ;;
+  esac
+  IFS=' ,' read -r -a tokens <<< "$raw"
+  for token in ${tokens[@]+"${tokens[@]}"}; do
+    if [[ "$token" =~ ^([^-]+)-([^-]+)$ ]]; then low=${BASH_REMATCH[1]}; high=${BASH_REMATCH[2]}; else low=$token; high=""; fi
+    for part in "$low" $high; do
+      if [[ "$part" =~ ^0[0-9]+$ ]]; then bad="запись «$part» с нулём в начале nft прочитает как восьмеричное число"; fi
+    done
+    [ -z "$bad" ] || fail_keep "$name: $bad; пишите порты десятичными числами без нулей в начале"
+    low=$(port_num "$low"); [[ "$low" =~ ^[0-9]+$ ]] || fail_keep "$name: не понял запись «${token:0:40}»; пишите порты десятичными числами"
+    if [ -n "$high" ]; then
+      high=$(port_num "$high"); [[ "$high" =~ ^[0-9]+$ ]] || fail_keep "$name: не понял запись «${token:0:40}»; пишите порты десятичными числами"
+      [ "$low" -ge 1 ] && [ "$high" -le 65535 ] && [ "$low" -le "$high" ] || fail_keep "$name: диапазон «${token:0:40}» вне 1–65535"
+      out="$out $low-$high"
+    else
+      [ "$low" -ge 1 ] && [ "$low" -le 65535 ] || fail_keep "$name: порт «${token:0:40}» вне 1–65535"
+      out="$out $low"
+    fi
+  done
+  [ -n "$out" ] || fail_keep "в $name нет ни одного порта"
+  printf -v "$name" '%s' "${out# }"
+}
+norm_ports GEO_PORTS
+norm_ports API_PORTS
+for ssh_port in $ssh_ports_now; do
+  if port_listed "$ssh_port" "$GEO_PORTS"; then''', "1.11.1 д7: порты для nft строятся из чисел")
+
+# С5: меню разрешало порт SSH в портах управления (если в списке есть адрес текущего подключения), а update-fw.sh такой выбор отклоняет —
+# после этого переставали проходить все обновления. Теперь меню отказывает сразу.
+menu = replace_once(menu, '''    if set(ports) & ssh_now:
+        client = admin_address()
+        if not client:
+            print("Не удалось определить адрес, с которого ты подключён. Порт совпадает с SSH: "
+                  "убедись, что твой адрес есть в списке, иначе потеряешь доступ.")
+        elif not any(ipaddress.ip_address(client) in network for network in networks):
+            raise ValueError(f"указан порт SSH. Добавь адрес текущего подключения ({client}).")
+''', '''    if set(ports) & ssh_now:
+        raise ValueError("порт SSH нельзя указывать среди портов управления: SSH остался бы открыт только адресам из этого списка, "
+                         "а обновление правил такой выбор отклоняет. Укажи другие порты")
+''', "1.11.1 д7: меню не принимает порт SSH как порт управления")
+
+# Н2: у записи без ключа (pub пустой или битый) отпечаток пустой и совпадал с любой строкой без ключа: стирались комментарии и пустые строки.
+menu = replace_once(menu, '''            blob = public_key_blob(public_line)
+            lines = read_key_file(descriptor, path).splitlines(keepends=True)''', '''            blob = public_key_blob(public_line)
+            if not blob:
+                return  # нет отпечатка: искать нечего, иначе совпали бы любые строки без ключа
+            lines = read_key_file(descriptor, path).splitlines(keepends=True)''', "1.11.1 д7: ключ без отпечатка ничего не удаляет")
+
+# Н3: не-UTF-8 в wide-ok.txt/wide-pending.txt останавливал применение; теперь плохие строки пропускаются по одной.
+menu = replace_once(menu, '''        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return result
+    for line in lines:
+        source, tab, value = line.partition("\\t")''', '''        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return result
+    for line in lines:
+        source, tab, value = line.partition("\\t")''', "1.11.1 д7: wide-файлы читаются построчно")
+
+# Н5/Н6: «checked» из 400 цифр, nan и inf ломали проверку новой версии.
+menu = replace_once(menu, '''        return version, float(data.get("checked", 0))
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+        return "", 0.0''', '''        checked = float(data.get("checked", 0))
+        if not 0 <= checked < 1e12:  # nan, inf, отрицательные и нелепо большие значения: как будто проверки не было
+            checked = 0.0
+        return version, checked
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError):
+        return "", 0.0''', "1.11.1 д7: кэш версии: переполнение, nan и inf")
+
+# Н7: fw-menu | head -3 печатал BrokenPipeError при выходе.
+menu = replace_once(menu, '''if __name__ == "__main__":
+    main()
+''', '''if __name__ == "__main__":
+    try:
+        main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+''', "1.11.1 д7: закрытый канал вывода без трейсбека")
+
 new_text = text
 
 for key, replacement in (("menu", menu), ("update", upd)):
@@ -7612,6 +7812,12 @@ new_text = replace_once(new_text, '''  ls -1dt /root/fw-rollbacks/upgrade.* 2>/d
     rm -rf -- "$old_backup"
   done || true
 ''', "1.11.1 д6: копии отката: только свои каталоги, новая не удаляется")
+
+# ---- 1.11.1: по отчёту агента, день 7, установщик
+# Н1: имя из 8 букв/цифр есть и у чужого каталога; чистятся только каталоги, в которых лежит копия fw-menu.
+new_text = replace_once(new_text, """'.*/upgrade\\.[A-Za-z0-9]{8}' -printf""",
+                        """'.*/upgrade\\.[A-Za-z0-9]{8}' -exec test -e '{}/fw-menu' \\; -printf""",
+                        "1.11.1 д7: чистятся только каталоги с копией fw-menu")
 
 new_hashes = {}
 for key, marker in (("update", "FW_UPDATER_FILE"), ("menu", "FW_MENU_FILE"), ("seed", "FW_SEED_FILE")):

@@ -94,7 +94,8 @@ class OneAddressParser(unittest.TestCase):
 
     def test_extra_wide_mapped_network_is_called_wide(self):
         text = run_updater("r9_extra_wide", TEST_EXTRA="::ffff:203.0.113.9/96")
-        self.assertIn("слишком широкая", text)
+        self.assertIn("закрыла бы весь интернет", text)
+        self.assertIn("код возврата: 0", text)
 
 
 class ApiAllowAsNftReadsIt(unittest.TestCase):

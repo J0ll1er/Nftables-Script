@@ -157,7 +157,7 @@ class BrokenListCache(unittest.TestCase):
         self.assertNotIn("not a network", content)
 
     def test_a_good_cache_still_catches_a_swollen_answer(self):
-        huge = " ".join(f"{number}.0.0.0/8" for number in range(11, 111))
+        huge = "11.0.0.0/8 12.0.0.0/8"  # 2^25 адресов: ровно предел источника, но во много раз больше кэша
         text = run_updater("r6_cache_good", CACHE_ASN="1", SCEN_RIPE_PREFIXES=huge)
         self.assertIn("аномальный размер списка AS61280", text)
 
@@ -166,7 +166,7 @@ class AsnSummary(unittest.TestCase):
     """Б5: ответ, заменённый кэшем из-за аномалии, не называется «полученным от RIPEstat»."""
 
     def test_summary_does_not_claim_the_swollen_answer(self):
-        huge = " ".join(f"{number}.0.0.0/8" for number in range(11, 111))
+        huge = "11.0.0.0/8 12.0.0.0/8"  # 2^25 адресов: ровно предел источника, но во много раз больше кэша
         text = run_updater("r6_summary", CACHE_ASN="1", SCEN_RIPE_PREFIXES=huge)
         self.assertNotIn("все 5 получены от RIPEstat", text)
         self.assertNotRegex(text, r"ASN: все \d+ получены от RIPEstat")

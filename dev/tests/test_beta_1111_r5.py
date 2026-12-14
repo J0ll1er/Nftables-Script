@@ -205,7 +205,7 @@ class AsnGrowth(unittest.TestCase):
     """Б5: ответ по ASN сравнивается с кэшем, как списки сканеров."""
 
     def test_a_swollen_answer_is_replaced_by_the_cache(self):
-        huge = " ".join(f"{number}.0.0.0/8" for number in range(11, 111))
+        huge = "11.0.0.0/8 12.0.0.0/8"  # 2^25 адресов: ровно предел источника, но во много раз больше кэша
         text = run_updater("r5_asn_huge", CACHE_ASN="1", SCEN_RIPE_PREFIXES=huge)
         self.assertIn("аномальный размер списка AS61280", text)
         self.assertIn("использую кэш", text)

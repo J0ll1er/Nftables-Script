@@ -56,7 +56,8 @@ class ExtraTxt(unittest.TestCase):
 
     def test_wide_network_still_names_the_file(self):
         out = run_updater("r11_extra3", dry=True, TEST_EXTRA="0.0.0.0/0")
-        self.assertIn("extra.txt: сеть «0.0.0.0/0» (запись 1)", out)
+        self.assertIn("extra.txt: запись 1 «0.0.0.0/0» закрыла бы весь интернет", out)
+        self.assertIn("код возврата: 0", out)
 
 
 class OrderOfChecks(unittest.TestCase):

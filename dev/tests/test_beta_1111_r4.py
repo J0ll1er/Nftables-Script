@@ -307,7 +307,7 @@ class DayFourFindings(unittest.TestCase):
 
 
 class QuietCtrlC(unittest.TestCase):
-    LINE = "import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)"
+    LINE = "import signal; signal.getsignal(signal.SIGINT) is signal.SIG_IGN or signal.signal(signal.SIGINT, signal.SIG_DFL)"
 
     def test_every_embedded_python_script_starts_with_the_quiet_exit(self):
         lines = (ROOT / "build" / "update-fw.sh").read_text().split("\n")

@@ -49,7 +49,7 @@ class WideApprovalPerSource(unittest.TestCase):
     """F15: подтверждение широкой сети привязано к источнику; старая запись без источника действует для всех."""
 
     def test_pair_for_the_same_source_is_applied(self):
-        run_updater("r13_pair1", TEST_SOURCES=SRC, SCEN_LIST_CONTENT="64.0.0.0/7", TEST_WIDE_OK=f"b.txt{TAB}64.0.0.0/7  # ok")
+        run_updater("r13_pair1", TEST_SOURCES=SRC, SCEN_LIST_CONTENT="64.0.0.0/7", TEST_WIDE_OK=f"{SRC}{TAB}64.0.0.0/7  # ok")
         self.assertIn("64.0.0.0/7", elements("r13_pair1"))
 
     def test_pair_for_another_source_is_not_applied(self):
@@ -82,18 +82,18 @@ class MenuWide(unittest.TestCase):
         return changed, out.getvalue()
 
     def test_confirmation_is_saved_with_the_source(self):
-        changed, _ = self.ask(f"b.txt{TAB}64.0.0.0/7\n")
+        changed, _ = self.ask(f"{SRC}{TAB}64.0.0.0/7\n")
         self.assertTrue(changed)
-        self.assertIn(f"b.txt{TAB}64.0.0.0/7", self.menu.WIDE_OK.read_text())
+        self.assertIn(f"{SRC}{TAB}64.0.0.0/7", self.menu.WIDE_OK.read_text())
 
     def test_same_net_from_another_source_is_asked_again(self):
         self.menu.WIDE_OK.write_text(f"a.txt{TAB}64.0.0.0/7  # ok\n")
-        changed, out = self.ask(f"b.txt{TAB}64.0.0.0/7\n")
+        changed, out = self.ask(f"{SRC}{TAB}64.0.0.0/7\n")
         self.assertTrue(changed)
         self.assertIn("b.txt", out)
 
     def test_whole_internet_is_never_offered(self):
-        changed, out = self.ask(f"b.txt{TAB}0.0.0.0/0\nb.txt{TAB}128.0.0.0/1\n")
+        changed, out = self.ask(f"{SRC}{TAB}0.0.0.0/0\nb.txt{TAB}128.0.0.0/1\n")
         self.assertFalse(changed)
         self.assertIn("не подтверждаются", out)
         self.assertFalse(self.menu.WIDE_OK.exists())
@@ -111,7 +111,7 @@ class PrivateNets(unittest.TestCase):
         self.assertIn("10.5.0.0/16", fwfile("r13_priv1", "private-pending.txt"))
 
     def test_allowed_private_net_is_applied(self):
-        out = run_updater("r13_priv2", TEST_SOURCES=SRC, SCEN_LIST_CONTENT="10.5.0.0/16", TEST_PRIVATE_OK=f"b.txt{TAB}10.5.0.0/16  # ok")
+        out = run_updater("r13_priv2", TEST_SOURCES=SRC, SCEN_LIST_CONTENT="10.5.0.0/16", TEST_PRIVATE_OK=f"{SRC}{TAB}10.5.0.0/16  # ok")
         self.assertIn("10.5.0.0/16", elements("r13_priv2"))
 
     def test_private_ipv6_is_skipped(self):

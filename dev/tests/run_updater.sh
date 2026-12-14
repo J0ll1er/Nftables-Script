@@ -28,6 +28,8 @@ printf 'AS61280\nAS34500\n' > "$T/fw/asn.txt"
 [ -z "${TEST_WIDE_OK_RAW:-}" ] || printf '%b' "$TEST_WIDE_OK_RAW" > "$T/fw/wide-ok.txt"
 [ -z "${TEST_TRUSTED:-}" ] || printf '%s\n' "$TEST_TRUSTED" >> "$T/fw/trusted.txt"
 [ -z "${TEST_EXTRA:-}" ] || printf '%s\n' "$TEST_EXTRA" > "$T/fw/extra.txt"
+# TEST_EXTRA_DIR=1: на месте extra.txt лежит каталог.
+[ -z "${TEST_EXTRA_DIR:-}" ] || { rm -rf "$T/fw/extra.txt"; mkdir "$T/fw/extra.txt"; }
 # TEST_SOURCES="записи": содержимое sources.txt.
 [ -z "${TEST_SOURCES:-}" ] || printf '%s\n' "$TEST_SOURCES" > "$T/fw/sources.txt"
 # TEST_GEO_ADDRS="число": прошлое подтверждённое число адресов геобазы (файл geo.addrs).
@@ -44,6 +46,13 @@ import os, sys, time
 age = time.time() - float(sys.argv[2]) * 86400
 os.utime(sys.argv[1], (age, age))
 PY
+# TEST_OK_NEWER=1: файлы разрешений новее кэша (подтверждение дано уже после того, как кэш записан).
+if [ -n "${TEST_OK_NEWER:-}" ]; then
+  sleep 0.05
+  for ok_file in "$T/fw/wide-ok.txt" "$T/fw/private-ok.txt"; do [ ! -f "$ok_file" ] || touch "$ok_file"; done
+fi
+# TEST_PRESETS_RAW="текст": содержимое presets.conf (\r, \n и т.п. разбираются как в printf %b).
+[ -z "${TEST_PRESETS_RAW:-}" ] || printf '%b' "$TEST_PRESETS_RAW" > "$T/fw/presets.conf"
 # TEST_BL_CACHE="адреса": кэш списка blocklist.de возрастом TEST_BL_CACHE_AGE_HOURS часов.
 if [ -n "${TEST_BL_CACHE:-}" ]; then
   printf '%s\n' "$TEST_BL_CACHE" > "$T/fw/scanner-cache/blocklist_ssh"

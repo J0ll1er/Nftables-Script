@@ -265,6 +265,14 @@ fi
 if [ -f "$ERRLOG" ] && [ "$(wc -l < "$ERRLOG")" -gt 500 ]; then
   ( umask 077; tail -n 300 "$ERRLOG" > "$ERRLOG.new" ) && mv -f "$ERRLOG.new" "$ERRLOG"
 fi
+# Файл, сохранённый в Блокноте (CRLF или BOM), source прочитал бы с лишним \r в значениях: лучше сразу сказать, что не так.
+conf_windows_check() {
+  if grep -q $'\r' "$1" 2>/dev/null || [ "$(head -c 3 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = efbbbf ]; then
+    fail_keep "в ${1##*/} концы строк Windows (CRLF) или метка BOM: пересохрани файл как Unix (LF), UTF-8 без BOM"
+  fi
+}
+[ ! -f "$DIR/fw.conf" ] || conf_windows_check "$DIR/fw.conf"
+[ ! -f "$DIR/local.conf" ] || conf_windows_check "$DIR/local.conf"
 if [ -f "$DIR/fw.conf" ]; then
   conf_error=$(bash -n "$DIR/fw.conf" 2>&1) || fail_keep "синтаксическая ошибка в fw.conf: ${conf_error:0:200}"
   # bash -n не видит «GEO_PORTS=443 8443» без кавычек: при чтении 8443 запускается как команда и теряется молча.
@@ -298,6 +306,7 @@ ZKEEN_MIRRORS="${ZKEEN_MIRRORS-https://raw.githubusercontent.com/jameszeroX/zkee
 [[ "$SSH_RATE_LIMIT" =~ ^[0-9]{1,4}$ ]] || fail_keep "SSH_RATE_LIMIT: число новых подключений в минуту (0 — выключено)"
 SSH_RATE_LIMIT=$((10#$SSH_RATE_LIMIT))
 [[ "$BLOCKLIST_SSH" =~ ^[01]$ ]] || fail_keep "BLOCKLIST_SSH: 1 (включено) или 0 (выключено)"
+case "$SSH_PORTS" in *,*) fail_keep "SSH_PORTS: порты перечисляются через пробел, без запятых (например «22 2200»)" ;; esac
 for ssh_port in $SSH_PORTS; do
   [[ "$ssh_port" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$ssh_port" -le 65535 ] \
     || fail_keep "SSH_PORTS: порты от 1 до 65535, без нуля в начале (0022 nft прочтёт как восьмеричное число)"
@@ -360,7 +369,7 @@ SCAN_FILES=(
 )
 ENABLED_PRESETS="skipa antiscanner classic fofa"
 if [ -f "$DIR/presets.conf" ]; then
-  ENABLED_PRESETS=$(sed 's/#.*//' "$DIR/presets.conf")
+  ENABLED_PRESETS=$(sed 's/#.*//; s/\r//g; 1s/^\xEF\xBB\xBF//' "$DIR/presets.conf")
 fi
 selected_presets=""
 for preset in $ENABLED_PRESETS; do
@@ -450,6 +459,7 @@ source, out4, out6, label, names, min4, min6 = sys.argv[1:8]
 limits = {4: int(min4), 6: int(min6)}
 NAME = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 found = {4: set(), 6: set()}
+warnings = []
 def valid_net(text):
     try:
         ipaddress.ip_network(text)
@@ -492,16 +502,18 @@ for number, raw in enumerate(text.splitlines(), 1):
     if network.prefixlen < limits[network.version]:
         if limits[4] == 1:
             # extra.txt: сеть на весь интернет пропускается, остальные записи применяются
-            print(f"WARN: {label}: запись {number} «{shown}» закрыла бы весь интернет — она пропущена, остальные записи применены", file=sys.stderr)
+            warnings.append(f"WARN: {label}: запись {number} «{shown}» закрыла бы весь интернет — она пропущена, остальные записи применены")
             continue
         sys.exit(f"{label}: сеть «{shown}» (запись {number}) слишком широкая: она открыла бы доступ почти всем адресам")
     if limits[4] == 4 and label.startswith("trusted") and network.prefixlen < (16 if network.version == 4 else 32):
-        print(f"WARN: {label}: сеть «{shown}» (запись {number}) очень широкая — из блокировок выпадет много адресов", file=sys.stderr)
+        warnings.append(f"WARN: {label}: сеть «{shown}» (запись {number}) очень широкая — из блокировок выпадет много адресов")
     found[network.version].add(network)
 for version, path in ((4, out4), (6, out6)):
     with open(path, "w", encoding="utf-8") as handle:
         for network in sorted(found[version], key=lambda item: (int(item.network_address), item.prefixlen)):
             handle.write((str(network.network_address) if network.prefixlen == network.max_prefixlen else str(network)) + "\n")
+for warning in warnings:
+    print(warning, file=sys.stderr)
 PY
 ); then fail_keep "$out"; fi
   [ -z "$out" ] || while IFS= read -r warn_line; do note "$warn_line"; done <<< "$out"
@@ -527,6 +539,11 @@ if [ -f "$DIR/sources.txt" ]; then
     custom_total=$((custom_total+1))
   done < <(clean "$DIR/sources.txt")
 fi
+
+# Отчёты по одному источнику: попадают в общие, только если данные источника (или его кэша) пошли в правила.
+src_reports_reset() { : > "$TMP/src.wide"; : > "$TMP/src.private"; : > "$TMP/src.conflict"; }
+src_reports_commit() { cat "$TMP/src.wide" >> "$TMP/wide"; cat "$TMP/src.private" >> "$TMP/private"; cat "$TMP/src.conflict" >> "$TMP/conflict"; src_reports_reset; }
+CACHE_REJECTED=0; FETCH_FILTERED=0
 
 # wide_finish: итог по слишком широким сетям. Они пропущены и не блокируются, пока их не подтвердят в fw-menu.
 wide_finish() {
@@ -644,6 +661,7 @@ max_v6 = int(os.environ.get("FW_MAX_SOURCE_V6", "4194304"))
 def allowed(network, pairs, anynet):
     return network in anynet or (label, network) in pairs
 def add_net(network, wide):
+    privs = []
     # Сеть, внутри которой лежит неразрешённая частная сеть, режется: частная часть вырезается и попадает в отчёт.
     pieces = [network]
     if not final_pass:
@@ -654,7 +672,7 @@ def add_net(network, wide):
                 continue
             if not private_report:
                 raise ValueError(f"сеть {network} содержит частную сеть {private}, которая не блокируется без разрешения (fw-menu --allow-private {private} {label})")
-            private_skipped.append(private)
+            privs.append(private)
             cut_pieces = []
             for piece in pieces:
                 if piece.subnet_of(private):
@@ -664,7 +682,7 @@ def add_net(network, wide):
                 else:
                     cut_pieces.append(piece)
             pieces = cut_pieces
-    entries[network.version].append((network, pieces, wide))
+    entries[network.version].append((network, pieces, wide, privs))
 try:
     for raw in source.read_text(encoding="utf-8-sig").splitlines():
         value = raw.partition("#")[0].strip()
@@ -695,7 +713,7 @@ try:
         holes = [item for item in PRIVATE_NETS + service_nets if item.version == version]
         def covers(items):
             return any(item.prefixlen == 0 for item in ipaddress.collapse_addresses(
-                [piece for _, pieces, _ in items for piece in pieces] + holes))
+                [piece for _, pieces, _, _ in items for piece in pieces] + holes))
         if covers(entries[version]):
             kept = [item for item in entries[version] if item[0].prefixlen >= cut[version]]
             conflicts.extend(("cover", label or "итог", item[0]) for item in entries[version] if item[0].prefixlen < cut[version])
@@ -703,13 +721,14 @@ try:
             if covers(entries[version]):
                 raise ValueError("список закрыл бы весь интернет: убери из источников и из wide-ok.txt очень широкие сети")
     for version in (4, 6):
-        by_version[version] = [piece for _, pieces, _ in entries[version] for piece in pieces]
+        by_version[version] = [piece for _, pieces, _, _ in entries[version] for piece in pieces]
+        private_skipped.extend(item for _, _, _, privs in entries[version] for item in privs)
     lines = []
     # Предел считается по записям не шире порога: широкие сети человек подтверждает отдельно.
     total_v4 = sum(item.num_addresses for item in ipaddress.collapse_addresses(
-        [piece for _, pieces, wide in entries[4] if not wide for piece in pieces]))
+        [piece for _, pieces, wide, _ in entries[4] if not wide for piece in pieces]))
     total_v6 = sum(max(1, item.num_addresses >> 96) for item in ipaddress.collapse_addresses(
-        [piece for _, pieces, wide in entries[6] if not wide for piece in pieces]))
+        [piece for _, pieces, wide, _ in entries[6] if not wide for piece in pieces]))
     for networks in by_version.values():
         for network in ipaddress.collapse_addresses(networks):
             lines.append(str(network.network_address) if network.prefixlen == network.max_prefixlen else str(network))
@@ -745,7 +764,7 @@ import signal; signal.getsignal(signal.SIGINT) is signal.SIG_IGN or signal.signa
 from pathlib import Path
 import sys, time
 path = Path(sys.argv[1])
-sys.exit(0 if time.time() - path.stat().st_mtime <= int(sys.argv[2]) * 86400 else 1)
+sys.exit(0 if -3600 <= time.time() - path.stat().st_mtime <= int(sys.argv[2]) * 86400 else 1)
 PY
   then
     note "WARN: кэш ${1##*/} старше $MAX_CACHE_DAYS дней, пропускаю"
@@ -777,12 +796,18 @@ PY
   else note "WARN: кэш $label повреждён и удалён, источник в этот раз пропущен"; fi
   return 1
 }
+# approval_newer ФАЙЛ КЭШ МЕТКА: в файле разрешений есть строка этого источника (или старая строка без источника), и файл новее кэша.
+approval_newer() {
+  [ -f "$1" ] && [ "$1" -nt "$2" ] || return 1
+  awk -F'\t' -v label="$3" '{ sub(/#.*/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); if ($0 == "") next; if (NF == 1 || $1 == label) found = 1 } END { exit found ? 0 : 1 }' "$1"
+}
+
 growth_ok() {
   local fresh=$1 cache=$2 label=$3
   if [ -d "$cache" ]; then note "WARN: на месте кэша $label лежит каталог, а не файл (удалите его вручную): сравнение размера пропущено"; return 0; fi
   cache_fresh "$cache" || return 0
   # Подтверждённая человеком сеть законно меняет размер списка: после подтверждения сравнение пропускается один раз.
-  if [ "$DIR/wide-ok.txt" -nt "$cache" ] || [ "$DIR/private-ok.txt" -nt "$cache" ]; then return 0; fi
+  if approval_newer "$DIR/wide-ok.txt" "$cache" "${3:-}" || approval_newer "$DIR/private-ok.txt" "$cache" "${3:-}"; then return 0; fi
   local rc=0
   python3 -I - "$fresh" "$cache" "$MAX_GROWTH" "$MIN_KEEP" <<'PY' || rc=$?
 import signal; signal.getsignal(signal.SIGINT) is signal.SIG_IGN or signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -820,6 +845,7 @@ cache_filtered() {
     [ ! -s "$TMP/cache.err" ] || cat "$TMP/cache.err" >&2
     return 0
   fi
+  CACHE_REJECTED=1
   note "WARN: кэш $1 не прошёл проверку и не используется: $(head -c 200 "$TMP/cache.err" 2>/dev/null)"
   return 1
 }
@@ -897,12 +923,14 @@ PY
 dl() {
   local limit=$1 target=$2 code size
   shift 2
+  DL_REJECTED=0
   command curl -fs --max-filesize "$limit" "$@" | head -c "$((limit + 1))" > "$target"
   code=${PIPESTATUS[0]}
   size=$(wc -c < "$target" 2>/dev/null || echo 0)
   if [ "$size" -gt "$limit" ]; then
     rm -f -- "$target"
-    note "WARN: ответ больше предела $limit байт — отброшен"
+    note "WARN: ответ${DL_WHAT:+ источника $DL_WHAT} больше предела $limit байт — отброшен"
+    DL_REJECTED=1
     return 1
   fi
   return "$code"
@@ -917,7 +945,7 @@ import ipaddress
 from pathlib import Path
 import sys
 SKIP = [ipaddress.ip_network(net) for net in (
-    "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
     "224.0.0.0/4", "240.0.0.0/4", "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8")]
 found = set()
 for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines():
@@ -939,7 +967,7 @@ Path(sys.argv[2]).write_text("".join(f"{a}\n" for a in sorted(found, key=lambda 
 PY
 }
 # Файл не старше N минут (кэш списка живёт недолго: в нём адреса за двое суток).
-bl_younger_than() { [ -s "$1" ] && [ -n "$(find "$1" -maxdepth 0 -mmin "-$2" 2>/dev/null)" ]; }
+bl_younger_than() { [ -s "$1" ] && [ -n "$(find "$1" -maxdepth 0 -mmin "-$2" ! -newermt 'now + 1 hour' 2>/dev/null)" ]; }
 
 # schedule_blocklist: следующее обновление списка через 6 часов (разовый таймер systemd, живёт до перезагрузки;
 # после неё цепочку заново запускает ближайшее суточное обновление).
@@ -1143,13 +1171,22 @@ fetch_scanner_file() {
     urls=("https://raw.githubusercontent.com/${spec%%@*}/${spec#*@}" "https://cdn.jsdelivr.net/gh/$spec" "https://fastly.jsdelivr.net/gh/$spec")
   fi
   for url in "${urls[@]}"; do
-    dl "$MAX_LIST_BYTES" "$TMP/one" -L --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time 10 "$url" || continue
+    if ! DL_WHAT="$FW_WIDE_LABEL" dl "$MAX_LIST_BYTES" "$TMP/one" -L --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time 10 "$url"; then
+      [ "${DL_REJECTED:-0}" = 0 ] || FETCH_REJECTED=1
+      continue
+    fi
     if ! reason=$(normalize_scanners "$TMP/one" "$destination" "$MIN_PREFIX4" "$MIN_PREFIX6" 2>&1); then
       note "WARN: ${spec##*/} с ${url#https://} отклонён: $reason"
       FETCH_REJECTED=1
       continue
     fi
-    [ -s "$destination" ] || continue
+    if [ ! -s "$destination" ]; then
+      if grep -q '[^[:space:]]' "$TMP/one" 2>/dev/null; then
+        FETCH_REJECTED=1; FETCH_FILTERED=1
+        note "WARN: ${spec##*/}: после проверки не осталось ни одной сети (частные, особые и слишком широкие сети ждут подтверждения)"
+      fi
+      continue
+    fi
     case "$url" in
       https://raw.githubusercontent.com/*|https://gist.githubusercontent.com/*) ;;
       *) printf 'Зеркало для %s: %s\n' "${spec##*/}" "${url#https://}" ;;
@@ -1245,35 +1282,42 @@ fi
 : > "$TMP/scan_raw"; ok=0; cached=0; missing=0
 # Источник без свежих данных и без кэша пропускается с предупреждением:
 # геофильтр и остальные списки важнее, чем одна недоступная ссылка.
-mkdir "$TMP/scanner" "$TMP/asn" || fail_keep "не удалось создать временный каталог списков"
+mkdir "$TMP/scanner" "$TMP/asn" "$TMP/cached" || fail_keep "не удалось создать временный каталог списков"
 for index in "${!SCAN_FILES[@]}"; do
   spec=${SCAN_FILES[$index]}
   name=${SCAN_NAMES[$index]}
   label=$name
   case "$name" in custom_*) label=$spec ;; esac
   fresh="$TMP/scanner/$name"
-  FETCH_REJECTED=0; got=0
+  src_reports_reset
+  export FW_WIDE_REPORT="$TMP/src.wide" FW_PRIVATE_REPORT="$TMP/src.private" FW_CONFLICT_REPORT="$TMP/src.conflict"
+  FETCH_REJECTED=0; FETCH_FILTERED=0; CACHE_REJECTED=0; got=0
   fetch_scanner_file "$spec" "$fresh" "$label" && got=1
   if [ "$got" = 1 ] && ! growth_ok "$fresh" "$SCAN_CACHE/$name" "$label"; then got=0; FETCH_REJECTED=1; fi
+  if [ "$got" = 1 ] || [ "$FETCH_FILTERED" = 1 ]; then src_reports_commit; else src_reports_reset; fi
   why="недоступен или пуст"
   [ "$FETCH_REJECTED" = 0 ] || why="отклонён (причина выше)"
+  nocache="кэша нет"
   if [ "$got" = 1 ]; then
     source_list="$fresh"
     ok=$((ok+1))
   elif cache_fresh "$SCAN_CACHE/$name" && cache_valid "$SCAN_CACHE/$name" "$label" \
-       && cache_filtered "$label" "$SCAN_CACHE/$name" "$TMP/scanner/$name.cache"; then
-    source_list="$TMP/scanner/$name.cache"
+       && cache_filtered "$label" "$SCAN_CACHE/$name" "$TMP/cached/$name"; then
+    source_list="$TMP/cached/$name"
     cached=$((cached+1))
+    src_reports_commit
     note "WARN: источник $label $why, использую кэш"
   else
     missing=$((missing+1))
-    note "WARN: источник $label $why и кэша нет — в этот раз без него"
+    [ "$CACHE_REJECTED" = 0 ] || nocache="кэш отклонён (причина выше)"
+    note "WARN: источник $label $why и $nocache — в этот раз без него"
     continue
   fi
   debom "$source_list" >> "$TMP/scan_raw" || fail_keep "не прочитался список $name"
   printf '\n' >> "$TMP/scan_raw"
 done
 asn_total=0; asn_cached=0; asn_missing=0
+src_reports_reset
 for asn in $(clean "$DIR/asn.txt"); do
   asn=${asn^^}
   [[ "$asn" =~ ^(AS)?[0-9]{1,10}$ ]] || fail_keep "некорректная запись в asn.txt: $asn"
@@ -1283,6 +1327,9 @@ for asn in $(clean "$DIR/asn.txt"); do
   fresh="$TMP/asn/$asn"
   answered=0
   ripe_before=$SRC_RIPE; ipverse_before=$SRC_IPVERSE
+  src_reports_reset
+  export FW_WIDE_REPORT="$TMP/src.wide" FW_PRIVATE_REPORT="$TMP/src.private" FW_CONFLICT_REPORT="$TMP/src.conflict"
+  CACHE_REJECTED=0
   fetch_asn "$asn" "$fresh" && answered=1
   asn_anomaly=0
   if [ -s "$fresh" ] && ! growth_ok "$fresh" "$asn_cache" "$asn"; then
@@ -1290,11 +1337,13 @@ for asn in $(clean "$DIR/asn.txt"); do
     if [ "$SRC_RIPE" -gt "$ripe_before" ]; then SRC_RIPE=$((SRC_RIPE-1))
     elif [ "$SRC_IPVERSE" -gt "$ipverse_before" ]; then SRC_IPVERSE=$((SRC_IPVERSE-1)); fi
   fi
+  if [ -s "$fresh" ]; then src_reports_commit; else src_reports_reset; fi
   if [ -s "$fresh" ]; then
     asn_source="$fresh"
   elif cache_fresh "$asn_cache" && cache_valid "$asn_cache" "$asn" \
-       && cache_filtered "$asn" "$asn_cache" "$TMP/asn/$asn.cache"; then
-    asn_source="$TMP/asn/$asn.cache"
+       && cache_filtered "$asn" "$asn_cache" "$TMP/cached/$asn"; then
+    asn_source="$TMP/cached/$asn"
+    src_reports_commit
     asn_cached=$((asn_cached+1))
     if [ "$asn_anomaly" = 1 ]; then
       :  # причину («аномальный размер списка») уже записал growth_ok
@@ -1308,12 +1357,14 @@ for asn in $(clean "$DIR/asn.txt"); do
     continue
   else
     missing=$((missing+1)); asn_missing=$((asn_missing+1))
-    note "WARN: нет данных по $asn и кэша нет — в этот раз без него"
+    if [ "$CACHE_REJECTED" = 0 ]; then note "WARN: нет данных по $asn и кэша нет — в этот раз без него"
+    else note "WARN: нет данных по $asn, кэш отклонён (причина выше) — в этот раз без него"; fi
     continue
   fi
   debom "$asn_source" >> "$TMP/scan_raw" || fail_keep "не прочитался список $asn"
   printf '\n' >> "$TMP/scan_raw"
 done
+export FW_WIDE_REPORT="$TMP/wide" FW_PRIVATE_REPORT="$TMP/private" FW_CONFLICT_REPORT="$TMP/conflict"
 if [ "$asn_total" -gt 0 ]; then
   # Итог по ASN: что получено и откуда. Всё, кроме «все от RIPEstat», попадает и в журнал ошибок.
   asn_fresh=$((SRC_RIPE+SRC_IPVERSE)); asn_warn=1
@@ -1332,6 +1383,9 @@ if [ "$asn_total" -gt 0 ]; then
   fi
   echo "$asn_line"
   if [ "$asn_warn" = 1 ]; then logline "WARN: $asn_line"; fi
+fi
+if { [ -e "$DIR/extra.txt" ] || [ -L "$DIR/extra.txt" ]; } && [ ! -f "$DIR/extra.txt" ]; then
+  note "WARN: extra.txt не обычный файл (каталог или битая ссылка): ручные блокировки не применены"
 fi
 if [ -f "$DIR/extra.txt" ]; then split_addrs "$DIR/extra.txt" "$TMP/extra_chk4" "$TMP/extra_chk6" extra.txt 0; fi
 if [ -f "$DIR/extra.txt" ]; then
@@ -1424,7 +1478,7 @@ for name in names:
         addresses.extend(found)
         continue
     reason = "ответ пустой или без глобальных адресов" if not found else f"слишком много адресов ({len(found)})"
-    kept = [(address, stamp) for address, stamp in cache.get(name, []) if now - stamp <= max_age]
+    kept = [(address, stamp) for address, stamp in cache.get(name, []) if -3600 <= now - stamp <= max_age]
     if kept:
         new_cache[name] = kept
         addresses.extend(address for address, _ in kept)
@@ -1949,7 +2003,7 @@ def network_text(network):
 
 
 def write_text_atomic(path, text):
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as staged:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", errors="surrogateescape", dir=path.parent, delete=False) as staged:
         staged_path = Path(staged.name)
         try:
             staged.write(text)
@@ -1964,7 +2018,11 @@ def append_entries(path, values):
     lock = os.open(path.parent / ".append.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        current = path.read_text(encoding="utf-8") if path.exists() else ""
+        try:
+            current = path.read_text(encoding="utf-8", errors="surrogateescape") if path.exists() else ""
+        except OSError as error:
+            print(f"Не удалось прочитать {path}: {error.strerror or error}", file=sys.stderr)
+            raise SystemExit(1)
         if current and not current.endswith("\n"):
             current += "\n"
         write_text_atomic(path, current + "\n".join(values) + "\n")
@@ -4068,6 +4126,10 @@ def status_body(problems):
     elif result == "success" and last_result() == "error":
         result = "failed"
     last_update = "успешно" if result == "success" else "завершилось с ошибкой" if result else "нет данных"
+    last_warn = result == "success" and last_result() == "warn"
+    if last_warn:
+        last_update = "прошло с замечаниями (смотри «Журнал ошибок»)"
+        problems.append((33, "последнее обновление прошло с замечаниями: смотри «Журнал ошибок»"))
     print(f"Служба обновления — {loaded}")
     print(f"Последнее обновление — {last_update}")
     if result and result != "success":
@@ -4407,7 +4469,9 @@ def ask_wide_networks():
     accepted = [network for source, network in read_wide_networks(WIDE_OK, True) if network.prefixlen > 1]
     offered, refused = [], []
     for source, network in sorted(items, key=lambda item: (-item[1].prefixlen, item[0], str(item[1]))):
-        trial = [item for item in accepted if item.version == network.version] + [network]
+        holes = [ipaddress.ip_network(item) for item in ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "::/128", "::1/128", "fe80::/10", "ff00::/8")]
+        holes = [item for item in holes + list(PRIVATE_NETS) if item.version == network.version]
+        trial = [item for item in accepted if item.version == network.version] + [network] + holes
         if any(item.prefixlen == 0 for item in ipaddress.collapse_addresses(trial)):
             refused.append((source, network))
         else:
@@ -4475,7 +4539,7 @@ def ask_private_networks():
 def allow_private(value, source):
     """fw-menu --allow-private СЕТЬ ИСТОЧНИК: разрешает блокировать частную сеть из этого источника."""
     try:
-        network = ipaddress.ip_network(value)
+        network = ipaddress.ip_network(value, strict=False)
     except ValueError:
         print(f"Не похоже на сеть: {clean_text(value[:60])}", file=sys.stderr)
         raise SystemExit(2)
@@ -9005,8 +9069,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    'd45df50fe4c66d3bbb5ccdbba4f4487f38bc22762bca8015fc1ff048d578c31e' "$stage/update-fw.sh" \
-    '043604781f36350b465412308a76681bb2d4e909584ec33c1b807593b3c395bd' "$stage/fw-menu" \
+    '983eff8720677086b55ab02b62f654c0d7e6619393321669a5f8cda5d78b8718' "$stage/update-fw.sh" \
+    '7c074fe5ff4de3d5b8d09f568e8edae80e0e990f4c1b9d6f8d548e1fb1f8a553' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

@@ -780,15 +780,15 @@ class WideNetworksAreApprovedOnlyIfShown(Base):
         import ipaddress
         self.menu.WIDE_PENDING = self.dir / "wide-pending.txt"
         self.menu.WIDE_OK = self.dir / "wide-ok.txt"
-        rows = [f"skip\t{n}.0.0.0/8" for n in range(1, 31)] + ["skip\t::/1", "skip\t8000::/1"]
+        rows = [f"skip\t{n}.0.0.0/8" for n in range(1, 31)] + ["skip\t::/2", "skip\t4000::/2"]
         self.menu.WIDE_PENDING.write_text("\n".join(rows) + "\n")
         self.menu.input = lambda prompt="": "да"
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.menu.ask_wide_networks()
         approved = self.menu.WIDE_OK.read_text()
-        self.assertIn("::/1", approved)
-        self.assertIn("8000::/1", approved)
+        self.assertIn("::/2", approved)
+        self.assertIn("4000::/2", approved)
         self.assertEqual(len([line for line in approved.splitlines() if line.strip()]), 30)
         self.assertIn("не подтверждены", out.getvalue())
 
@@ -834,10 +834,10 @@ class InstallerWithoutSshd(unittest.TestCase):
 
 class ServiceNetworks(unittest.TestCase):
     def test_loopback_link_local_and_multicast_are_dropped(self):
-        result, out = normalize(["10.0.0.0/8", "fe80::/10", "169.254.1.0/24", "224.0.0.0/4", "::1", "127.0.0.1",
+        result, out = normalize(["11.0.0.0/8", "fe80::/10", "169.254.1.0/24", "224.0.0.0/4", "::1", "127.0.0.1",
                                  "ff02::/16", "0.0.0.0/8", "203.0.113.0/24", "2001:db8::/32"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(sorted(out), ["10.0.0.0/8", "2001:db8::/32", "203.0.113.0/24"])
+        self.assertEqual(sorted(out), ["11.0.0.0/8", "2001:db8::/32", "203.0.113.0/24"])
         self.assertIn("служебных сетей", result.stderr)
 
     def test_ordinary_lists_are_untouched(self):

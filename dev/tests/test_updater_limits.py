@@ -32,10 +32,10 @@ class UpdaterLimits(unittest.TestCase):
         self.assertNotIn("10.2.0.0/16", re.search(r"set sc4.*?\n  }", rules, re.S).group())
 
     def test_missing_lan_setting_is_empty(self):
-        _, snapshot = self.run_case("default_lan", SCEN_LIST_CONTENT="10.2.0.0/16")
+        _, snapshot = self.run_case("default_lan", SCEN_LIST_CONTENT="11.2.0.0/16")
         rules = snapshot.read_text()
         self.assertNotIn("elements = {", re.search(r"set lan4.*?\n  }", rules, re.S).group())
-        self.assertIn("10.2.0.0/16", re.search(r"set sc4.*?\n  }", rules, re.S).group())
+        self.assertIn("11.2.0.0/16", re.search(r"set sc4.*?\n  }", rules, re.S).group())
 
     def test_same_line_count_but_ipv4_address_growth_uses_cache(self):
         output, snapshot = self.run_case("address_growth", TEST_CACHE_NAME="skipa_cidr.txt",
@@ -105,9 +105,9 @@ class UpdaterLimits(unittest.TestCase):
         self.assertFalse((fw / "geo.count").exists())
 
     def test_empty_lan_disables_exception(self):
-        _, snapshot = self.run_case("no_lan", TEST_LAN="", SCEN_LIST_CONTENT="10.2.0.0/16")
+        _, snapshot = self.run_case("no_lan", TEST_LAN="", SCEN_LIST_CONTENT="11.2.0.0/16")
         rules = snapshot.read_text()
-        self.assertIn("10.2.0.0/16", rules)
+        self.assertIn("11.2.0.0/16", rules)
         self.assertNotIn("elements = {", re.search(r"set lan4.*?\n  }", rules, re.S).group())
 
     def test_anomalous_growth_uses_cache(self):
@@ -130,7 +130,7 @@ class UpdaterLimits(unittest.TestCase):
         output, snapshot = self.run_case("ddns_trusted", TEST_LAN="", TEST_TRUSTED="home.example.invalid",
             TEST_DDNS_CACHE="home.example.invalid 203.0.113.5", SCEN_LIST_CONTENT="203.0.113.0/24")
         self.assertNotIn("не удалось проверить пересечения", output)
-        self.assertIn("удалено пересечений с trusted/LAN_ALLOW", output)
+        self.assertIn("удалено или обрезано сетей, пересекающихся с trusted/LAN_ALLOW", output)
         rules = snapshot.read_text()
         self.assertNotIn("203.0.113.0/24", re.search(r"set sc4.*?\n  }", rules, re.S).group())
         self.assertIn("203.0.113.5", re.search(r"set tr4.*?\n  }", rules, re.S).group())
@@ -160,7 +160,7 @@ class UpdaterLimits(unittest.TestCase):
     def test_trusted_overlap_is_removed(self):
         output, snapshot = self.run_case("trusted_overlap", TEST_LAN="",
             TEST_TRUSTED="203.0.113.5", SCEN_LIST_CONTENT="203.0.113.0/24")
-        self.assertIn("удалено пересечений с trusted/LAN_ALLOW", output)
+        self.assertIn("удалено или обрезано сетей, пересекающихся с trusted/LAN_ALLOW", output)
         self.assertNotIn("203.0.113.0/24", snapshot.read_text())
 
     def test_old_scanner_cache_is_skipped(self):
@@ -228,7 +228,7 @@ class UpdaterLimits(unittest.TestCase):
     def test_trusted_overlap_is_info_not_warning(self):
         output, _ = self.run_case("overlap_info", TEST_LAN="", TEST_TRUSTED="203.0.113.5",
                                   SCEN_LIST_CONTENT="203.0.113.0/24")
-        self.assertIn("INFO: из списков сканеров удалено пересечений", output)
+        self.assertIn("INFO: из списков сканеров удалено или обрезано сетей", output)
         self.assertIn("ИТОГ: ВСЁ В ПОРЯДКЕ", output)
 
     def test_restart_rolls_back_before_normal_update(self):

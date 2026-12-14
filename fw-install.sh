@@ -153,7 +153,7 @@ if [ "${1:-}" = "--watchdog" ]; then
   logger -t fw-watchdog -p auth.err "$msg" 2>/dev/null || true
   exit 1
 fi
-WARN_LOG=$(mktemp) || WARN_LOG=/dev/null
+WARN_LOG=$(mktemp -t fw-update-warn.XXXXXXXX) || WARN_LOG=/dev/null
 RESULT_SET=0
 # TMP из окружения не трогаем: on_exit удаляет только каталог, созданный самим скриптом.
 TMP=
@@ -169,6 +169,8 @@ on_exit() {
   fi
 }
 trap on_exit EXIT
+trap 'note "WARN: обновление прервано (Ctrl+C)"; exit 130' INT
+trap 'exit 143' TERM
 # strip_ctl: убирает из потока управляющие символы C0, C1 и символы смены направления текста (RLO и подобные).
 strip_ctl() {
   tr -d '\000-\010\013-\037\177' | LC_ALL=C sed -E 's/\xC2[\x80-\x9F]//g; s/\xE2\x80[\x8E\x8F\xAA-\xAE]//g; s/\xE2\x81[\xA6-\xA9]//g; s/\xD8\x9C//g'
@@ -285,7 +287,7 @@ BLOCKLIST_SSH="${BLOCKLIST_SSH:-1}"; BLOCKLIST_URL="https://lists.blocklist.de/l
 BLOCKLIST_REFRESH_MIN=360; BLOCKLIST_MAX_AGE_MIN=4320
 MAX_GROWTH="${MAX_GROWTH:-3}"; MIN_KEEP="${MIN_KEEP:-0.2}"; MAX_CACHE_DAYS="${MAX_CACHE_DAYS:-14}"
 # Самая широкая сеть, которую можно принять из чужого списка или анонса ASN.
-# Записи из extra.txt этим порогом не ограничены: их вносит администратор.
+# Записи из extra.txt проходят тот же порог: слишком широкая запись уходит в wide-pending и ждёт подтверждения.
 MIN_PREFIX4="${MIN_PREFIX4:-8}"; MIN_PREFIX6="${MIN_PREFIX6:-16}"
 HOOK="${HOOK:-input}"
 ZKEEN_MIRRORS="${ZKEEN_MIRRORS-https://raw.githubusercontent.com/jameszeroX/zkeen-ip/master/release/zkeenip.dat https://cdn.jsdelivr.net/gh/jameszeroX/zkeen-ip@master/release/zkeenip.dat https://fastly.jsdelivr.net/gh/jameszeroX/zkeen-ip@master/release/zkeenip.dat}"
@@ -294,13 +296,16 @@ ZKEEN_MIRRORS="${ZKEEN_MIRRORS-https://raw.githubusercontent.com/jameszeroX/zkee
 SSH_RATE_LIMIT=$((10#$SSH_RATE_LIMIT))
 [[ "$BLOCKLIST_SSH" =~ ^[01]$ ]] || fail_keep "BLOCKLIST_SSH: 1 (включено) или 0 (выключено)"
 for ssh_port in $SSH_PORTS; do
-  [[ "$ssh_port" =~ ^[0-9]{1,5}$ ]] && [ "$ssh_port" -ge 1 ] && [ "$ssh_port" -le 65535 ] \
-    || fail_keep "SSH_PORTS: порты от 1 до 65535"
+  [[ "$ssh_port" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$ssh_port" -le 65535 ] \
+    || fail_keep "SSH_PORTS: порты от 1 до 65535, без нуля в начале (0022 nft прочтёт как восьмеричное число)"
 done
 [[ "$MIN_PREFIX4" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || fail_keep "MIN_PREFIX4 должен быть от 1 до 32"
 [[ "$MIN_PREFIX6" =~ ^([1-9][0-9]?|1[01][0-9]|12[0-8])$ ]] || fail_keep "MIN_PREFIX6 должен быть от 1 до 128"
 # Предельный размер ответа в байтах: геобаза и всё остальное (списки сканеров, ответы по ASN).
 MAX_GEO_BYTES="${MAX_GEO_BYTES:-50000000}"; MAX_LIST_BYTES="${MAX_LIST_BYTES:-20000000}"
+MAX_SOURCE_V4="${MAX_SOURCE_V4:-33554432}"
+[[ "$MAX_SOURCE_V4" =~ ^[0-9]{1,12}$ ]] || fail_keep "MAX_SOURCE_V4: число IPv4-адресов на один источник"
+export FW_MAX_SOURCE_V4="$MAX_SOURCE_V4"
 [[ "$MAX_GEO_BYTES" =~ ^[1-9][0-9]{0,11}$ ]] || fail_keep "MAX_GEO_BYTES должен быть числом байт"
 [[ "$MAX_LIST_BYTES" =~ ^[1-9][0-9]{0,11}$ ]] || fail_keep "MAX_LIST_BYTES должен быть числом байт"
 python3 -I - "$MAX_GROWTH" "$MIN_KEEP" "$MAX_CACHE_DAYS" <<'PY' || fail_keep "неверные лимиты списков"
@@ -315,9 +320,12 @@ try:
 except (ValueError, AssertionError):
     sys.exit(1)
 PY
-TMP=$(mktemp -d) || fail_keep "не удалось создать временный каталог"
+find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'fw-update*' -user "$(id -u)" -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
+TMP=$(mktemp -d -t fw-update.XXXXXXXX) || fail_keep "не удалось создать временный каталог"
 : > "$TMP/wide"
+: > "$TMP/private"
 export FW_WIDE_REPORT="$TMP/wide" FW_WIDE_OK="$DIR/wide-ok.txt"
+export FW_PRIVATE_REPORT="$TMP/private" FW_PRIVATE_OK="$DIR/private-ok.txt"
 # очистка TMP и WARN_LOG выполняет on_exit
 
 OPENFILTERS="OpenFilters/internet-scanners@main/cidr"
@@ -430,6 +438,12 @@ source, out4, out6, label, names, min4, min6 = sys.argv[1:8]
 limits = {4: int(min4), 6: int(min6)}
 NAME = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 found = {4: set(), 6: set()}
+def valid_net(text):
+    try:
+        ipaddress.ip_network(text)
+    except ValueError:
+        return False
+    return True
 try:
     with open(source, "rb") as handle:
         raw_bytes = handle.read()
@@ -440,7 +454,7 @@ for number, raw in enumerate(text.splitlines(), 1):
     value = "".join(raw.partition("#")[0].split())
     if not value:
         continue
-    shown = value[:60].encode("utf-8", "backslashreplace").decode("utf-8", "replace")
+    shown = "".join(ch if ch.isprintable() else (f"\\u{ord(ch):04x}" if ord(ch) > 0xff else f"\\x{ord(ch):02x}") for ch in value[:60])
     try:
         address, slash, prefix = value.partition("/")
         if "%" in value:
@@ -453,9 +467,18 @@ for number, raw in enumerate(text.splitlines(), 1):
     except ValueError:
         if names == "1" and NAME.match(value.lower()):
             continue
+        pieces = raw.partition("#")[0].split()
+        if len(pieces) > 1 and all(valid_net(piece) for piece in pieces):
+            sys.exit(f"{label}: в одной строке несколько записей (запись {number}): «{shown}» — пиши по одной записи в строке")
         sys.exit(f"{label}: «{shown}» (запись {number}) не похожа на адрес или подсеть (в IPv4 без нулей в начале чисел, без зоны интерфейса)")
     if network.version == 6 and network.prefixlen >= 96 and network.network_address.ipv4_mapped is not None:
         network = ipaddress.ip_network((network.network_address.ipv4_mapped, network.prefixlen - 96))
+    if limits[4] == 4:
+        if (network.is_unspecified or network.is_loopback or network.is_multicast or network.is_link_local
+                or (network.version == 4 and network.network_address == ipaddress.ip_address("255.255.255.255"))):
+            sys.exit(f"{label}: «{shown}» (запись {number}) — служебный адрес, в доверенные он не годится")
+        if label.startswith("trusted") and network.prefixlen < (16 if network.version == 4 else 32):
+            print(f"WARN: {label}: сеть «{shown}» (запись {number}) очень широкая — из блокировок выпадет много адресов", file=sys.stderr)
     if network.prefixlen < limits[network.version]:
         sys.exit(f"{label}: сеть «{shown}» (запись {number}) слишком широкая: она открыла бы доступ почти всем адресам")
     found[network.version].add(network)
@@ -465,6 +488,7 @@ for version, path in ((4, out4), (6, out6)):
             handle.write((str(network.network_address) if network.prefixlen == network.max_prefixlen else str(network)) + "\n")
 PY
 ); then fail_keep "$out"; fi
+  [ -z "$out" ] || while IFS= read -r warn_line; do note "$warn_line"; done <<< "$out"
 }
 
 # Свои списки с GitHub: /opt/fw/sources.txt, на строку одна запись
@@ -503,6 +527,23 @@ wide_finish() {
   fi
 }
 
+# private_finish: частные сети из списков не блокируются без разрешения; здесь итог и готовая команда.
+private_finish() {
+  local count first net src
+  if [ -s "$TMP/private" ]; then
+    sort -u "$TMP/private" > "$TMP/private.sorted"
+    count=$(wc -l < "$TMP/private.sorted")
+    if cp "$TMP/private.sorted" "$DIR/private-pending.txt.new" && mv -f "$DIR/private-pending.txt.new" "$DIR/private-pending.txt"; then :; else
+      logline "WARN: не записался private-pending.txt"
+    fi
+    first=$(head -n 1 "$TMP/private.sorted")
+    net=${first##*$'\t'}; src=${first%%$'\t'*}
+    note "WARN: из списков пропущено частных сетей: $count (первая: $net из $src). Они не блокируются. Если нужны: fw-menu --allow-private $net $src"
+  else
+    rm -f "$DIR/private-pending.txt"
+  fi
+}
+
 # normalize_scanners ИСТОЧНИК НАЗНАЧЕНИЕ [МИН_ПРЕФИКС_V4 МИН_ПРЕФИКС_V6]
 # Без порогов отклоняется только сеть, покрывающая всё семейство адресов.
 normalize_scanners() {
@@ -516,6 +557,7 @@ import sys
 source, destination = map(Path, sys.argv[1:3])
 minimum = {4: int(sys.argv[3]), 6: int(sys.argv[4])}
 by_version = {4: [], 6: []}
+MAPPED = ipaddress.ip_network("::ffff:0:0/96")
 approved = set()
 service_nets = [ipaddress.ip_network(item) for item in
                 ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "::/128", "::1/128", "fe80::/10", "ff00::/8")]
@@ -524,44 +566,86 @@ okfile = os.environ.get("FW_WIDE_OK")
 report_path = os.environ.get("FW_WIDE_REPORT")
 label = os.environ.get("FW_WIDE_LABEL", "")
 skipped = []
-if okfile:
+def read_ok(path):
+    pairs, anynet = set(), set()
     try:
-        for raw_ok in Path(okfile).read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        for raw_ok in Path(path).read_text(encoding="utf-8-sig", errors="replace").splitlines():
             text_ok = raw_ok.partition("#")[0].strip()
-            if text_ok:
-                try:
-                    approved.add(ipaddress.ip_network(text_ok))
-                except ValueError:
-                    pass
+            if not text_ok:
+                continue
+            owner, tab, text_net = text_ok.partition("\t")
+            if not tab:
+                owner, text_net = "", text_ok
+            try:
+                net_ok = ipaddress.ip_network(text_net.strip())
+            except ValueError:
+                continue
+            if owner.strip():
+                pairs.add((owner.strip(), net_ok))
+            else:
+                anynet.add(net_ok)
     except (OSError, ValueError):
         pass
+    return pairs, anynet
+approved_any = set()
+private_ok, private_any = set(), set()
+if okfile:
+    approved, approved_any = read_ok(okfile)
+if os.environ.get("FW_PRIVATE_OK"):
+    private_ok, private_any = read_ok(os.environ["FW_PRIVATE_OK"])
+PRIVATE_NETS = [ipaddress.ip_network(item) for item in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")]
+SPECIAL_NETS = [ipaddress.ip_network(item) for item in ("2002::/16", "2001::/32", "64:ff9b::/96", "64:ff9b:1::/48")]
+private_report = os.environ.get("FW_PRIVATE_REPORT")
+private_skipped = []
+final_pass = os.environ.get("FW_FINAL_PASS") == "1"
+max_v4 = int(os.environ.get("FW_MAX_SOURCE_V4", "33554432"))
+def allowed(network, pairs, anynet):
+    return network in anynet or (label, network) in pairs
 try:
     for raw in source.read_text(encoding="utf-8-sig").splitlines():
         value = raw.partition("#")[0].strip()
         if not value:
             continue
         network = ipaddress.ip_network(value)
+        if network.version == 6 and network.subnet_of(MAPPED):
+            network = ipaddress.ip_network((ipaddress.IPv4Address(int(network.network_address) & 0xFFFFFFFF), network.prefixlen - 96))
         if any(network.version == item.version and network.subnet_of(item) for item in service_nets):
             service_dropped += 1
             continue
-        if network.prefixlen < minimum[network.version] and network not in approved:
+        if not final_pass and any(network.version == item.version and network.subnet_of(item) for item in PRIVATE_NETS) and not allowed(network, private_ok, private_any):
+            if not private_report:
+                raise ValueError(f"частная сеть {network} не блокируется без разрешения (fw-menu --allow-private {network} {label})")
+            private_skipped.append(network)
+            continue
+        too_wide = network.prefixlen < minimum[network.version]
+        special = not final_pass and any(network.version == item.version and network.overlaps(item) for item in SPECIAL_NETS)
+        if (too_wide or special) and not allowed(network, approved, approved_any):
             if not report_path:
-                raise ValueError(f"слишком широкая сеть {network} (порог /{minimum[network.version]})")
+                raise ValueError(f"слишком широкая или особая сеть {network} (порог /{minimum[network.version]})")
             skipped.append(network)
             continue
         by_version[network.version].append(network)
     lines = []
+    # Предел считается по записям не шире порога: широкие сети человек подтверждает отдельно.
+    total_v4 = sum(item.num_addresses for item in ipaddress.collapse_addresses(
+        [item for item in by_version[4] if item.prefixlen >= minimum[4]]))
     for networks in by_version.values():
         for network in ipaddress.collapse_addresses(networks):
             if network.prefixlen == 0:
                 raise ValueError("scanner list covers an entire IP family")
             lines.append(str(network.network_address) if network.prefixlen == network.max_prefixlen else str(network))
+    if total_v4 > max_v4 and not final_pass:
+        raise ValueError(f"источник охватывает {total_v4} IPv4-адресов — больше предела {max_v4} (MAX_SOURCE_V4)")
     destination.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
     if service_dropped:
         print(f"INFO: из списка убрано служебных сетей (loopback, link-local, multicast): {service_dropped}", file=sys.stderr)
     if skipped and report_path:
         with open(report_path, "a", encoding="utf-8") as report_file:
             for item in skipped:
+                report_file.write(f"{label}\t{item}\n")
+    if private_skipped and private_report:
+        with open(private_report, "a", encoding="utf-8") as report_file:
+            for item in private_skipped:
                 report_file.write(f"{label}\t{item}\n")
 except (OSError, ValueError) as error:
     sys.exit(str(error))
@@ -661,17 +745,30 @@ okfile = os.environ.get("FW_WIDE_OK")
 report_path = os.environ.get("FW_WIDE_REPORT")
 label = os.environ.get("FW_WIDE_LABEL", "")
 skipped = []
-if okfile:
+def read_ok(path):
+    pairs, anynet = set(), set()
     try:
-        for raw_ok in Path(okfile).read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        for raw_ok in Path(path).read_text(encoding="utf-8-sig", errors="replace").splitlines():
             text_ok = raw_ok.partition("#")[0].strip()
-            if text_ok:
-                try:
-                    approved.add(ipaddress.ip_network(text_ok))
-                except ValueError:
-                    pass
+            if not text_ok:
+                continue
+            owner, tab, text_net = text_ok.partition("\t")
+            if not tab:
+                owner, text_net = "", text_ok
+            try:
+                net_ok = ipaddress.ip_network(text_net.strip())
+            except ValueError:
+                continue
+            if owner.strip():
+                pairs.add((owner.strip(), net_ok))
+            else:
+                anynet.add(net_ok)
     except (OSError, ValueError):
         pass
+    return pairs, anynet
+approved_any = set()
+if okfile:
+    approved, approved_any = read_ok(okfile)
 label = asn
 try:
     payload = json.loads(source.read_text(encoding="utf-8"))
@@ -681,7 +778,9 @@ try:
     lines = []
     for item in payload["data"]["prefixes"]:
         network = ipaddress.ip_network(item["prefix"])
-        if network.prefixlen < minimum[network.version] and network not in approved:
+        if network.version == 6 and network.subnet_of(ipaddress.ip_network("::ffff:0:0/96")):
+            network = ipaddress.ip_network((ipaddress.IPv4Address(int(network.network_address) & 0xFFFFFFFF), network.prefixlen - 96))
+        if network.prefixlen < minimum[network.version] and not (network in approved_any or (label, network) in approved):
             if not report_path:
                 raise ValueError(f"слишком широкая сеть {network} (порог /{minimum[network.version]})")
             skipped.append(network)
@@ -1127,8 +1226,15 @@ if [ "$asn_total" -gt 0 ]; then
   if [ "$asn_warn" = 1 ]; then logline "WARN: $asn_line"; fi
 fi
 if [ -f "$DIR/extra.txt" ]; then split_addrs "$DIR/extra.txt" "$TMP/extra_chk4" "$TMP/extra_chk6" extra.txt 0; fi
-if [ -f "$DIR/extra.txt" ]; then cat "$TMP/extra_chk4" "$TMP/extra_chk6" >> "$TMP/scan_raw"; fi
-if ! normalize_scanners "$TMP/scan_raw" "$TMP/scan_normalized" 2> "$TMP/norm.err"; then
+if [ -f "$DIR/extra.txt" ]; then
+  cat "$TMP/extra_chk4" "$TMP/extra_chk6" > "$TMP/extra_raw"
+  if ! FW_WIDE_LABEL="extra.txt" normalize_scanners "$TMP/extra_raw" "$TMP/extra_norm" "$MIN_PREFIX4" "$MIN_PREFIX6" 2> "$TMP/norm.err"; then
+    fail_keep "список сканеров некорректен: $(head -c 300 "$TMP/norm.err" 2>/dev/null)"
+  fi
+  [ ! -s "$TMP/norm.err" ] || cat "$TMP/norm.err" >&2
+  cat "$TMP/extra_norm" >> "$TMP/scan_raw"
+fi
+if ! FW_FINAL_PASS=1 normalize_scanners "$TMP/scan_raw" "$TMP/scan_normalized" 2> "$TMP/norm.err"; then
   fail_keep "список сканеров некорректен: $(head -c 300 "$TMP/norm.err" 2>/dev/null)"
 fi
 [ ! -s "$TMP/norm.err" ] || cat "$TMP/norm.err" >&2
@@ -1238,8 +1344,8 @@ ddns_resolve
 # Исключить из внешних блокировок сети, которые затрагивают доверенные или LAN.
 printf '%s\n' "$(unispace "$LAN_ALLOW")" | tr ' ,\t' '\n\n\n' > "$TMP/lan_raw"
 debom "$DIR/trusted.txt" "$DIR/trusted.local.txt" "$TMP/ddns_ips" 2>/dev/null > "$TMP/tr_raw"
-split_addrs "$TMP/tr_raw" "$TMP/tr4" "$TMP/tr6" "trusted.txt и trusted.local.txt" 1
-split_addrs "$TMP/lan_raw" "$TMP/lan4" "$TMP/lan6" LAN_ALLOW 0
+split_addrs "$TMP/tr_raw" "$TMP/tr4" "$TMP/tr6" "trusted.txt и trusted.local.txt" 1 4 7
+split_addrs "$TMP/lan_raw" "$TMP/lan4" "$TMP/lan6" LAN_ALLOW 0 4 7
 cat "$TMP/tr4" "$TMP/tr6" "$TMP/lan4" "$TMP/lan6" > "$TMP/protected_raw"
 if ! removed=$(python3 -I - "$TMP/scan_normalized" "$TMP/protected_raw" 2>"$TMP/overlap.err" <<'PY'
 import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -1268,17 +1374,40 @@ try:
         if net.prefixlen < (4 if net.version == 4 else 7):
             raise ValueError(f"слишком широкая сеть в trusted/LAN_ALLOW: {value}")
         allowed.append(net)
-    lines = blocked.read_text().splitlines()
-    kept = [line for line in lines if not any(
-        (network := ipaddress.ip_network(line)).version == safe.version and network.overlaps(safe)
-        for safe in allowed)]
-    blocked.write_text(''.join(line + '\n' for line in kept))
-    print(len(lines) - len(kept))
+    guards = list(allowed)
+    changed = 0
+    examples = []
+    kept = {4: [], 6: []}
+    for line in blocked.read_text().splitlines():
+        network = ipaddress.ip_network(line)
+        pieces = [network]
+        for guard in guards:
+            if guard.version != network.version:
+                continue
+            rest = []
+            for piece in pieces:
+                if not piece.overlaps(guard):
+                    rest.append(piece)
+                elif not piece.subnet_of(guard):
+                    rest.extend(piece.address_exclude(guard))
+            pieces = rest
+        if pieces != [network]:
+            changed += 1
+            if len(examples) < 3:
+                examples.append(str(network))
+        kept[network.version].extend(pieces)
+    out = []
+    for version in (4, 6):
+        for net in ipaddress.collapse_addresses(kept[version]):
+            out.append(str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net))
+    blocked.write_text(''.join(line + '\n' for line in out))
+    print(changed, ','.join(examples) or '-')
 except (OSError, ValueError) as error:
     sys.exit(str(error))
 PY
 ); then fail_keep "не удалось проверить пересечения списков: $(head -c 300 "$TMP/overlap.err" 2>/dev/null)"; fi
-[ "$removed" -eq 0 ] || note "INFO: из списков сканеров удалено пересечений с trusted/LAN_ALLOW: $removed"
+read -r removed overlap_examples <<< "$removed"
+[ "$removed" -eq 0 ] || note "INFO: из списков сканеров удалено или обрезано сетей, пересекающихся с trusted/LAN_ALLOW: $removed (например $overlap_examples)"
 split "$TMP/scan_normalized" "$TMP/sc4" "$TMP/sc6"
 
 # 3. Trusted и LAN_ALLOW разобраны выше, до проверки пересечений
@@ -1521,6 +1650,7 @@ echo "RU v4/v6: $(wc -l < "$TMP/ru4")/$(wc -l < "$TMP/ru6") | сканеры v4/
 [ "$SSH_RULES" = 0 ] || echo "SSH: не больше $SSH_RATE_LIMIT новых подключений в минуту с одного адреса (порты: $SSH_LIST)"
 [ "$BL_RULES" = 0 ] || echo "blocklist.de SSH: $(cat "$TMP/bl4" "$TMP/bl6" | wc -l) адр. на портах $BL_PORTS"
 wide_finish
+private_finish
 if [ "$DRY" = 1 ]; then echo "DRY: синтаксис ок, ничего не применено"; verdict "проверка прошла, правила не менялись"; exit 0; fi
 nft -f "$TMP/new.nft" || fail_keep "nft не применил новые правила"
 staged_rules=$(mktemp "$DIR/.fw.nft.XXXXXXXX") || fail_save "не создался временный файл правил"
@@ -1634,7 +1764,7 @@ WATCHDOG_TIMER_FILE = Path("/etc/systemd/system/fw-watchdog.timer")
 NFT_DROPIN = Path("/etc/systemd/system/nftables.service.d/10-fw-restore.conf")
 SCHEDULE_FILE = TIMER_FILE.with_name(TIMER_FILE.name + ".d") / "10-fw-menu-schedule.conf"
 SETTING_FILES = ("fw.conf", "local.conf", "extra.txt", "trusted.txt", "trusted.local.txt",
-                 "asn.txt", "sources.txt", "presets.conf", "wide-ok.txt")
+                 "asn.txt", "sources.txt", "presets.conf", "wide-ok.txt", "private-ok.txt")
 REINSTALL_GUARD = "fw_reinstall_guard"
 PROXY_NAMES = {
     "nginx", "nginx-proxy", "nginx-proxy-manager", "openresty", "swag",
@@ -4145,9 +4275,18 @@ def read_wide_networks(path, with_source=False):
 
 def ask_wide_networks():
     """Сети, которые шире порога, скрипт пропускает. Здесь их можно подтвердить. True — список изменился."""
-    approved = set(read_wide_networks(WIDE_OK))
-    items = sorted({(source, network) for source, network in read_wide_networks(WIDE_PENDING, True)
-                    if network not in approved}, key=lambda item: (-item[1].num_addresses, item[0], str(item[1])))
+    approved_pairs = {(source, network) for source, network in read_wide_networks(WIDE_OK, True) if source}
+    approved_any = {network for source, network in read_wide_networks(WIDE_OK, True) if not source}
+    pending = {(source, network) for source, network in read_wide_networks(WIDE_PENDING, True)
+               if network not in approved_any and (source, network) not in approved_pairs}
+    hopeless = sorted(pending, key=lambda item: (item[0], str(item[1])))
+    hopeless = [item for item in hopeless if item[1].prefixlen <= 1]
+    if hopeless:
+        paint(31, "Сети /0 и /1 не подтверждаются: они закрыли бы почти весь интернет. Убери их из источника:")
+        for source, network in hopeless:
+            print(f"  {network_text(network)} — источник {source or 'не указан'}")
+    items = sorted({item for item in pending if item[1].prefixlen > 1},
+                   key=lambda item: (-item[1].num_addresses, item[0], str(item[1])))
     if not items:
         return False
     print()
@@ -4162,7 +4301,7 @@ def ask_wide_networks():
     if answer != "да":
         print("Сети остаются неблокируемыми. Спросим снова при следующей проверке.")
         return False
-    append_entries(WIDE_OK, [f"{network_text(network)}  # подтверждено {datetime.date.today()}, источник {source or '?'}"
+    append_entries(WIDE_OK, [(f"{source}\t" if source else "") + f"{network_text(network)}  # подтверждено {datetime.date.today()}"
                              for source, network in items[:30]])
     print("Сохранено в wide-ok.txt. Эти сети теперь блокируются при каждом обновлении.")
     if len(items) > 30:
@@ -4170,9 +4309,63 @@ def ask_wide_networks():
     return True
 
 
+PRIVATE_PENDING = DIRECTORY / "private-pending.txt"
+PRIVATE_OK = DIRECTORY / "private-ok.txt"
+PRIVATE_NETS = [ipaddress.ip_network(item) for item in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")]
+PRIVATE_SOURCE_RE = re.compile(r"[A-Za-z0-9._@:/-]{1,200}")
+
+
+def ask_private_networks():
+    """Частные сети из списков скрипт не блокирует. Здесь их можно разрешить. True — список изменился."""
+    allowed = read_wide_networks(PRIVATE_OK, True)
+    pairs = {(source, network) for source, network in allowed if source}
+    anynet = {network for source, network in allowed if not source}
+    items = sorted({(source, network) for source, network in read_wide_networks(PRIVATE_PENDING, True)
+                    if network not in anynet and (source, network) not in pairs and PRIVATE_SOURCE_RE.fullmatch(source or "")},
+                   key=lambda item: (item[0], str(item[1])))
+    if not items:
+        return False
+    print()
+    paint(33, f"В списках найдены частные сети: {len(items)}. Сейчас они пропускаются и не блокируются.")
+    for source, network in items[:30]:
+        print(f"  {network_text(network)} — источник {source}")
+    if len(items) > 30:
+        print(f"  … и ещё {len(items) - 30} (они не разрешаются этим ответом)")
+    print("Если это ошибка источника, оставь как есть. Если сеть нужна — разреши.")
+    answer = input("Блокировать эти частные сети? Введи «да», Enter — не блокировать: ").strip().casefold()
+    if answer != "да":
+        print("Частные сети остаются неблокируемыми. Спросим снова при следующей проверке.")
+        return False
+    append_entries(PRIVATE_OK, [f"{source}\t{network_text(network)}  # разрешено {datetime.date.today()}" for source, network in items[:30]])
+    print("Сохранено в private-ok.txt. Эти сети теперь блокируются при каждом обновлении.")
+    return True
+
+
+def allow_private(value, source):
+    """fw-menu --allow-private СЕТЬ ИСТОЧНИК: разрешает блокировать частную сеть из этого источника."""
+    try:
+        network = ipaddress.ip_network(value)
+    except ValueError:
+        print(f"Не похоже на сеть: {clean_text(value[:60])}", file=sys.stderr)
+        raise SystemExit(2)
+    if not any(network.version == item.version and network.subnet_of(item) for item in PRIVATE_NETS):
+        print(f"{network_text(network)} — не частная сеть, разрешать её не нужно.", file=sys.stderr)
+        raise SystemExit(2)
+    if not PRIVATE_SOURCE_RE.fullmatch(source):
+        print("Источник: имя списка из сообщения (буквы, цифры и . _ @ : / -).", file=sys.stderr)
+        raise SystemExit(2)
+    if any(item_source == source and item == network for item_source, item in read_wide_networks(PRIVATE_OK, True)):
+        print(f"{network_text(network)} из {source} уже разрешена.")
+        return
+    append_entries(PRIVATE_OK, [f"{source}\t{network_text(network)}  # разрешено {datetime.date.today()}"])
+    print(f"Разрешено: {network_text(network)} из {source}. Применится при следующем обновлении: {UPDATER}")
+
+
 def dry_run():
     ok = run(UPDATER, "--dry")
-    if ask_wide_networks():
+    changed = ask_wide_networks()
+    changed = ask_private_networks() or changed
+    if changed:
         print("Повторяю проверку с учётом подтверждённых сетей.")
         ok = run(UPDATER, "--dry")
     return ok
@@ -5473,6 +5666,7 @@ def apply_rules():
         return
     warn_reverse_proxy()
     ask_wide_networks()
+    ask_private_networks()
     use_prerouting = ask_prerouting_hook()
     if input("Применить правила и включить ежедневное обновление? Введи «да»: ").strip().casefold() != "да":
         return
@@ -6600,11 +6794,28 @@ def gist_sources():
     return [value for value in entries(SOURCES) if value.startswith("gist:")]
 
 
-def refuse_gist_rollback(version):
+def unsupported_gist_entries(backup):
+    """Записи gist: из sources.txt, которые update-fw.sh из копии не поймёт (по регулярке самой копии)."""
     found = gist_sources()
     if not found:
+        return []
+    try:
+        text = (backup / "update-fw.sh").read_text(encoding="utf-8", errors="replace")
+        match = re.search(r"^GIST_SPEC='([^'\n]+)'", text, re.M)
+        pattern = re.compile(match.group(1)) if match else None
+    except (OSError, re.error):
+        pattern = None
+    if pattern is None:
+        return found
+    return [value for value in found if not pattern.search(value)]
+
+
+def refuse_gist_rollback(version, found=None, what=None):
+    found = gist_sources() if found is None else found
+    if not found:
         return False
-    print(f"В sources.txt есть записи gist:, а версия {version} их не понимает и остановит каждое обновление правил:")
+    what = what or f"версия {version}"
+    print(f"В sources.txt есть записи gist:, а {what} их не понимает и остановит каждое обновление правил:")
     for value in found:
         print(f"  {value}")
     print("Удали их (Настроить блокировки → Удалить ручные IP, подсети, ASN или свои списки) и повтори откат.")
@@ -6624,11 +6835,9 @@ def rollback_local():
     if index is None:
         return
     backup = backups[index]
-    try:
-        knows_gist = b"GIST_SPEC=" in (backup / "update-fw.sh").read_bytes()
-    except OSError:
-        knows_gist = False
-    if not knows_gist and refuse_gist_rollback(backup_version(backup)):
+    unsupported = unsupported_gist_entries(backup)
+    stamp_text = datetime.datetime.fromtimestamp(backup.stat().st_mtime).strftime("%d.%m.%Y %H:%M")
+    if unsupported and refuse_gist_rollback(backup_version(backup), unsupported, f"копия от {stamp_text}"):
         return
     answer = input("Вернуть скрипты из этой копии? Правила и настройки не изменятся. Введи «да»: ")
     if answer.strip().casefold() != "да":
@@ -6763,12 +6972,16 @@ def main():
     known_arguments = (["--ssh-password-restore"], ["--ssh-key-sweep"], ["--motd"], ["--ensure-motd"], ["--refresh-latest"],
                        ["--check-proxy"], ["--profile"], ["--suggest"])
     if args and args not in known_arguments and not (
-            len(args) == 2 and args[0] == "--rollback" and re.fullmatch(r"[0-9a-f]{32}", args[1])):
+            len(args) == 2 and args[0] == "--rollback" and re.fullmatch(r"[0-9a-f]{32}", args[1])) and not (
+            len(args) == 3 and args[0] == "--allow-private"):
         refuse_unknown_argument()
     if os.geteuid() != 0:
         raise SystemExit("Запусти fw-menu от root.")
     if len(sys.argv) == 3 and sys.argv[1] == "--rollback" and re.fullmatch(r"[0-9a-f]{32}", sys.argv[2]):
         rollback_rules(sys.argv[2])
+        return
+    if len(sys.argv) == 4 and sys.argv[1] == "--allow-private":
+        allow_private(sys.argv[2], sys.argv[3])
         return
     if sys.argv[1:] == ["--ssh-password-restore"]:
         restore_password_login(announce=False)
@@ -8652,8 +8865,8 @@ WantedBy=timers.target
 FW_WATCHDOG_TIMER_FILE
 
 if ! printf '%s  %s\n%s  %s\n%s  %s\n' \
-    '968ab84eb826a9103708bbeeccd9e9cb9e8bb2bb04ae3ea46c1dd253c64a6832' "$stage/update-fw.sh" \
-    'd771c7eeaafb9840c7c2a60cdb7e492f3c2e92e9256219c856aae54882044acc' "$stage/fw-menu" \
+    '0752ecccbc04a5ebce5dc48b990b2129391a829221e04c9a54e00216dcd6b84c' "$stage/update-fw.sh" \
+    'ceecd00e591ab0c332d4cc460b46302301830bb444fe946cf0ca7be186aba062' "$stage/fw-menu" \
     '05111a5a7d9680df7bde7b7f24bfaa530a012b6d965e62a477e93fe5f6b3e521' "$stage/seed.txt" | sha256sum -c - >/dev/null; then
   echo 'Блок вставился с искажениями (контрольная сумма не сошлась). Ничего не изменено.' >&2
   exit 1

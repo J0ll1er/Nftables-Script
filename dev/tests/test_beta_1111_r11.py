@@ -206,7 +206,7 @@ class RollbackWithGist(unittest.TestCase):
     def make_backup(self, knows_gist):
         backup = self.menu.BACKUP_ROOT / "upgrade.test"
         backup.mkdir(parents=True)
-        (backup / "update-fw.sh").write_text("GIST_SPEC=x\n" if knows_gist else "SOURCE_SPEC=x\n")
+        (backup / "update-fw.sh").write_text("GIST_SPEC='^gist:[A-Za-z0-9-]+/[0-9a-f]{4,40}/[A-Za-z0-9._-]+$'\n" if knows_gist else "SOURCE_SPEC=x\n")
         (backup / "fw-menu").write_text('FW_VERSION = "1.11.0"\n')
 
     def test_local_rollback_is_refused(self):
